@@ -147,7 +147,13 @@ export async function networkRead(
       subscribed: !!p.results.length,
       payment: billing(c),
       demand: forecast(
-        requests.filter((t) => owned.has(t.item)).map((t) => t.created),
+        requests
+          .filter(
+            (t) =>
+              owned.has(t.item) &&
+              items.find((i) => i.id === t.item)?.billing !== "simulation",
+          )
+          .map((t) => t.created),
         Date.now(),
         since,
       ),
@@ -190,7 +196,7 @@ const payload = z
     days: z.number().int().min(1).max(90).optional(),
     cleaned: z.literal(true).optional(),
     checked: z.literal(true).optional(),
-    method: z.enum(["cash", "upi"]).optional(),
+    method: z.enum(["cash", "upi", "simulation"]).optional(),
     received: z.literal(true).optional(),
     sent: z.literal(true).optional(),
     vpa: z
@@ -386,7 +392,9 @@ export async function networkChange(
         ["request", "approve", "handover", "issue", "checkout"].includes(op)
       )
         ensure(
-          unit.billing === "manual" ? op !== "checkout" : unit.billing === mode,
+          unit.billing === "manual" || unit.billing === "simulation"
+            ? op !== "checkout"
+            : unit.billing === mode,
           "Rental checkout unavailable.",
         );
     }

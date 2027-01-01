@@ -541,3 +541,54 @@ test("network recovery retains durable history, strips PINs and requires fresh m
   await assert.rejects(restoreEmpty(blank.db, duplicate));
   assert.equal((await capture(blank.db)).records.members.length, 0);
 });
+test("two approved accounts can rehearse handover and refunds without a live payment path", async () => {
+  const { act, get, enroll } = setup();
+  await enroll();
+  const item = (
+    await act(ngo, "add", {
+      listing: {
+        ...listing,
+        mode: "Rental",
+        simulation: true,
+        rate: 10,
+        deposit: 20,
+      },
+    })
+  ).data.items[0].id;
+  const booking = (await act(alice, "request", { item, days: 2 })).data
+    .requests[0].id;
+  const b = { item, booking };
+  const d = (await act(ngo, "approve", b)).data;
+  assert.equal(d.items[0].billing, "simulation");
+  const { paymentQR } = await import("../lib/payments.ts");
+  assert.equal(
+    paymentQR(
+      { ...d.network.membership, vpa: "desk@invalid", payee: "Example" },
+      d.items[0],
+      d.requests[0],
+    ),
+    "",
+  );
+  const pin = (await act(alice, "issue", b)).data.requests[0].pin;
+  const handover = { ...b, pin, checked: true, received: true };
+  for (const method of ["cash", "upi"])
+    await assert.rejects(act(ngo, "handover", { ...handover, method }), {
+      code: 400,
+    });
+  await act(ngo, "handover", { ...handover, method: "simulation" });
+  await assert.rejects(act(alice, "checkout", b), { code: 409 });
+  await act(ngo, "return", b);
+  await act(alice, "refundRequest", b);
+  for (const op of ["depositSent", "refundSent"]) {
+    await assert.rejects(act(ngo, op, { ...b, sent: true, method: "cash" }), {
+      code: 400,
+    });
+    await act(ngo, op, { ...b, sent: true, method: "simulation" });
+  }
+  const ledger = (await get(alice)).requests[0].ledger;
+  assert.deepEqual(
+    ledger.map((e) => e.amount),
+    [40, 20, 20, 20],
+  );
+  assert.ok(ledger.every((e) => e.method === "simulation"));
+});

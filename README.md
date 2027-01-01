@@ -50,6 +50,16 @@ The load script exercises the service locally with 40 synthetic accounts, 200 it
 4. The provider lists one physical unit at a time. A different member requests it. The provider approves it. The borrower generates a ten-minute code at pickup. The provider receives a short booking reference and checks the code in person. Five pickup attempts per booking are allowed in a ten-minute window.
 5. Free loans return for inspection. Donations leave the catalogue permanently. Each listing can have one pending, approved or active reservation. Others can queue for a loan.
 
+## Two-person test
+
+Use separate sign-ins on the [Pune network](https://medrelay-pune.broadchord512.chatgpt.site/network). This exercise tests a shared booking without sending money. The sample listing is visible to approved members. Use fictional equipment details and a public demonstration location.
+
+1. Both participants request network access. The administrator approves the two known accounts in Admin review → Member access. The provider applies under Account & NGO access, leaving both UPI fields blank. The administrator checks the application and approves it separately.
+2. The provider selects List equipment → Rental → **Test rental** and sets a ₹10 daily rate with a ₹20 deposit. Before submitting, check that Test rental is selected. The simulation label is permanent.
+3. The borrower selects the listing marked Test and requests two days. Check that the test total is ₹40. The provider approves. The borrower generates a pickup code and shows it directly to the provider. Never send codes, payment addresses or account details in a GitHub review.
+4. The provider checks the simulation box and completes the handover. The receipt must show PRACTICE. Record return, request a ₹20 rent refund as the borrower and simulate the ₹20 deposit return and ₹20 rent refund as the provider. Confirm both entries in My requests. Pause the sample listing after inspection.
+5. Record only pass or fail and the test date. This verifies the two account views. Bank settlement and real refunds require separate reconciliation by the participants.
+
 ## Pay at pickup
 
 Cash works by default. No payment gateway or identity documents are needed to run the practice flow. For a walkthrough, list a rental in practice mode with a ₹100 daily rate and ₹500 deposit, then request it for two days. The pickup total is ₹700. Approve as provider, get the code in My requests and simulate receiving ₹700 at pickup. No real money changes hands in practice mode.
@@ -91,7 +101,7 @@ Email notifications are generic. The database outbox retries on subsequent netwo
 - Open Admin review → Network backups. Compare the current revision to the latest copy, use Back up now if needed and select Verify. Investigate snapshot_failed and snapshot_storage_missing in Worker logs. The snapshot size guard is 12 MB. A committed booking remains valid if its snapshot fails.
 - Snapshots contain member emails, provider payment addresses, shared inventory, saved items, requests, audit and payment records. Keep the bucket private. Practice data, pickup codes, subscription settings, mail queues and throttle counters are excluded.
 - For disaster recovery, restrict the audience, pause writes and preserve the original database. Use an empty migrated shared database attached to the same private bucket and identity gateway. In Network backups verify the chosen revision, then restore and confirm. Recovery is transactional and refuses a populated network. Recheck membership and provider records, reapprove members, regenerate pickup codes and reconcile outstanding payments before reopening.
-- The automated recovery drill uses synthetic users, SQLite and an in-memory bucket. It checks a valid restore, a nonempty target, missing audit history and rollback after a duplicate payment record. Do a separate hosted drill before relying on it for real transactions.
+- The automated recovery drill uses synthetic users, SQLite and an in-memory bucket. It checks a valid restore, a nonempty target, missing audit history and rollback after a duplicate payment record. An additional one-time Worker check uses synthetic records in separate drill tables and a dedicated drill object in R2. It exercises the same snapshot, verification and empty-target restore code. It checks the ledger, membership reset, PIN removal and booking records. The drill_runs row records completion and status. The synthetic drill does not restore customer data or exercise a regional outage.
 
 ## Operator checklist for real equipment
 
@@ -99,6 +109,12 @@ Email notifications are generic. The database outbox retries on subsequent netwo
 - Before taking money, verify the provider, pricing, refund process and reconciliation procedure. Test any optional payment channel separately, including pending and failed transactions. Confirm the sender domain and test opt-in delivery.
 - Agree a retention and deletion schedule, hosted restore drill, operator escalation, independent security review, privacy review and equipment inspection procedures. Test load with realistic inventory sizes. Listings and account histories currently load as a whole.
 - Keep shared bookings approval-only. For an incident, suspend the affected provider or restrict access at the gateway, disable optional integrations, reconcile pending transactions and restore the last compatible Worker. Preserve migration history and verify readiness before reopening.
+
+## Independent review
+
+Reviewers should use the proposed commit and local fixtures. Record the commit ID, scope, tests run, outcomes, unresolved risks and decision. Check membership and provider approvals, pickup-code isolation, payment confirmations, the separation of test and real records, and recovery boundaries. The tests include a simulated storage failure. A passing build alone does not represent an independent audit.
+
+Use the repository owner's private reporting channel for sensitive details. Keep public review comments free of credentials, real user data and payment records. Live service testing and transfers are outside the scope of code review.
 
 ## Attribution
 

@@ -30,7 +30,11 @@ export function RentalTotal({ item, days }: { item: Item; days: number }) {
         <b>{money(item.deposit || 0)}</b>
       </div>
       <div>
-        <strong>Total at pickup</strong>
+        <strong>
+          {item.billing === "simulation"
+            ? "Test total · Do not pay"
+            : "Total at pickup"}
+        </strong>
         <strong>{money(due(item, days))}</strong>
       </div>
     </div>
@@ -75,18 +79,22 @@ export function Receipt({
         <h3>
           Record {label} · {money(amount)}
         </h3>
-        <label>
-          How did you return the money?
-          <span className="select">
-            <select required name="method" defaultValue="">
-              <option value="" disabled>
-                Choose method
-              </option>
-              <option value="cash">Cash</option>
-              <option value="upi">UPI</option>
-            </select>
-          </span>
-        </label>
+        {item.billing === "simulation" ? (
+          <input type="hidden" name="method" value="simulation" />
+        ) : (
+          <label>
+            How did you return the money?
+            <span className="select">
+              <select required name="method" defaultValue="">
+                <option value="" disabled>
+                  Choose method
+                </option>
+                <option value="cash">Cash</option>
+                <option value="upi">UPI</option>
+              </select>
+            </span>
+          </label>
+        )}
         <label className="tick">
           <input required type="checkbox" />
           {demo ? "Simulate returning" : "I have already returned"}{" "}
