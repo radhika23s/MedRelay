@@ -149,3 +149,11 @@ export const paymentLog = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.workspace, t.booking, t.action] })],
 );
+
+export const members = sqliteTable("members", {
+  member: text().primaryKey(),
+  id: text().notNull().unique(),
+  email: text().notNull(),
+  state: text().notNull(),
+  created: integer().notNull(),
+});

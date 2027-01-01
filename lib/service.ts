@@ -5,6 +5,7 @@ import {
   type Item,
   type Booking,
   type EventRow,
+  type PaymentEntry,
   areas,
   modes,
   types,
@@ -163,11 +164,17 @@ type Session = {
   mail: boolean;
 };
 export async function change(
-  db: D1Database,
+  db: D1Database | null,
   w: string,
   body: unknown,
   session?: Session,
+  practice?: Data,
 ) {
+  ensure(
+    db ? !practice : practice && !session && w === "guest" && !practice.network,
+    "Invalid data source.",
+    403,
+  );
   ensure((w === NETWORK) === Boolean(session), "Access denied.", 403);
   const parsed = schema.safeParse(body);
   ensure(parsed.success, "Check the form fields and try again.", 400);
@@ -208,7 +215,7 @@ export async function change(
         403,
       );
   }
-  const d = await read(db, w),
+  const d = db ? await read(db, w) : structuredClone(practice!),
     now = Date.now();
   ensure(
     d.revision === a.revision,
@@ -221,7 +228,7 @@ export async function change(
   );
   const statements: D1PreparedStatement[] = [];
   function run(q: string, ...values: (number | string | null)[]) {
-    statements.push(db.prepare(q).bind(...values));
+    if (db) statements.push(db.prepare(q).bind(...values));
   }
   let key = a.item || "";
   const borrowerId = session?.id || "You",
@@ -254,9 +261,9 @@ export async function change(
         l.mode === "Rental" ? session.payment : "off",
       );
     }
-    statements.push(
-      itemSQL(db, w, { ...l, id: key, state: "ready", created: now }),
-    );
+    const listing: Item = { ...l, id: key, state: "ready", created: now };
+    if (db) statements.push(itemSQL(db, w, listing));
+    else d.items.unshift(listing);
     if (l.deposit)
       run("INSERT INTO rental_settings VALUES(?,?,?)", w, key, l.deposit);
     log = "Listed equipment";
@@ -266,7 +273,14 @@ export async function change(
     const bookings = d.requests.filter((b) => b.item === key);
     const active = bookings.find(occupied);
     const set = (s: Item["state"]) =>
-      run("UPDATE equipment SET state=? WHERE workspace=? AND id=?", s, w, key);
+      db
+        ? run(
+            "UPDATE equipment SET state=? WHERE workspace=? AND id=?",
+            s,
+            w,
+            key,
+          )
+        : (it.state = s);
     function next() {
       const first = bookings.filter((b) => b.status === "waiting").pop();
       if (first) {
@@ -279,15 +293,18 @@ export async function change(
           w,
           first.id,
         );
+        if (!db) first.status = "requested";
         log += " · Next request promoted";
       }
     }
     if (a.action === "save") {
       if ((session?.saved || d.saved).includes(key)) {
         run("DELETE FROM saved WHERE workspace=? AND item=?", savedKey, key);
+        if (!db) d.saved = d.saved.filter((id) => id !== key);
         log = "Removed from saved";
       } else {
         run("INSERT INTO saved VALUES (?,?)", savedKey, key);
+        if (!db) d.saved.push(key);
         log = "Saved equipment";
       }
     } else if (a.action === "request" || a.action === "queue") {
@@ -309,15 +326,28 @@ export async function change(
       );
       const days = it.mode === "Donation" ? 0 : provider ? 7 : a.days;
       ensure(days !== undefined, "Select a duration.", 400);
+      const requestID = crypto.randomUUID(),
+        requestPin = session ? "" : code();
+      if (!db)
+        d.requests.unshift({
+          id: requestID,
+          item: key,
+          pin: requestPin,
+          borrower,
+          days,
+          status: waiting ? "waiting" : "requested",
+          created: now,
+          picked: null,
+        });
       run(
         "INSERT INTO requests (workspace,id,item,borrower,days,status,pin,created) VALUES (?,?,?,?,?,?,?,?)",
         w,
-        crypto.randomUUID(),
+        requestID,
         key,
         borrower,
         days,
         waiting ? "waiting" : "requested",
-        session ? "" : code(),
+        requestPin,
         now,
       );
       log = waiting ? "Joined the waitlist" : "Requested equipment";
@@ -353,7 +383,12 @@ export async function change(
         run("UPDATE requests SET pin='' WHERE workspace=? AND id=?", w, b.id);
         run("DELETE FROM pickup WHERE booking=?", b.id);
       }
-      const move = (s: Booking["status"], time: number | null = b.picked) =>
+      const move = (s: Booking["status"], time: number | null = b.picked) => {
+        if (!db) {
+          b.status = s;
+          b.picked = time;
+          if (s !== "approved") b.pin = "";
+        }
         run(
           "UPDATE requests SET status=?, picked=? WHERE workspace=? AND id=?",
           s,
@@ -361,11 +396,20 @@ export async function change(
           w,
           b.id,
         );
+      };
       const manual =
         it.mode === "Rental" && (!session || session.payment === "manual");
       const entry = (action: string) =>
         b.ledger?.find((e) => e.action === action);
-      const record = (action: string, amount: number, method: string) =>
+      const record = (
+        action: PaymentEntry["action"],
+        amount: number,
+        method: PaymentEntry["method"],
+      ) => {
+        if (!db) {
+          (b.ledger ??= []).push({ action, amount, method, created: now });
+          b.paid = true;
+        }
         run(
           "INSERT INTO payment_log VALUES(?,?,?,?,?,?)",
           w,
@@ -375,6 +419,8 @@ export async function change(
           method,
           now,
         );
+      };
+      const wasWaiting = b.status === "waiting";
       switch (a.action) {
         case "refundRequest":
         case "refundSent":
@@ -414,13 +460,13 @@ export async function change(
           );
           move("cancelled");
           log = "Cancelled request";
-          if (b.status !== "waiting") next();
+          if (!wasWaiting) next();
           break;
         case "decline":
           ensure(["requested", "approved", "waiting"].includes(b.status));
           move("declined");
           log = "Declined request";
-          if (b.status !== "waiting") next();
+          if (!wasWaiting) next();
           break;
         case "approve":
           ensure(b.status === "requested" && it.state === "ready");
@@ -488,6 +534,17 @@ export async function change(
           now,
           who,
         );
+  }
+  if (!db) {
+    d.events.unshift({
+      revision: ++d.revision,
+      item: key,
+      actor: a.actor,
+      action: log,
+      created: now,
+    });
+    d.events = d.events.slice(0, 60);
+    return { data: d, message: log };
   }
   // A conflicting revision aborts the entire D1 transaction, including any queue changes.
   statements.unshift(

@@ -74,7 +74,14 @@ export type EventRow = {
   action: string;
   created: number;
 };
+export type Member = {
+  id: string;
+  email: string;
+  state: "pending" | "approved" | "blocked";
+  created: number;
+};
 export type Data = {
+  gate?: "new" | "pending" | "blocked" | "signin";
   network?: Network;
   items: Item[];
   requests: Booking[];
@@ -231,6 +238,7 @@ export type Provider = {
   status: string;
 };
 export type Network = {
+  members: Member[];
   admin: boolean;
   membership?: Provider;
   applications: Provider[];

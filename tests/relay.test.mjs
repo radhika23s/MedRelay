@@ -145,3 +145,50 @@ test("rate limit for committed changes", async () => {
   for (let i = 0; i < 50; i++) await act("save");
   await assert.rejects(act("save"), { code: 429 });
 });
+test("public practice runs without a database and never changes other visitors' data", async () => {
+  const { seed } = await import("../lib/model.ts");
+  const first = {
+    items: seed(),
+    requests: [],
+    saved: [],
+    events: [],
+    revision: 0,
+  };
+  let data = first;
+  async function apply(action, actor, extra = {}) {
+    data = (
+      await change(
+        null,
+        "guest",
+        { item: "mr-103", revision: data.revision, action, actor, ...extra },
+        undefined,
+        data,
+      )
+    ).data;
+  }
+  await apply("request", "Borrower", { days: 7 });
+  const booking = data.requests[0].id;
+  await apply("approve", "Provider", { booking });
+  const pin = data.requests[0].pin;
+  await apply("handover", "Provider", {
+    booking,
+    pin,
+    received: true,
+    method: "cash",
+    checked: true,
+  });
+  assert.equal(data.requests[0].ledger[0].amount, 840);
+  await apply("return", "Provider", { booking });
+  await apply("refundRequest", "Borrower", { booking });
+  await apply("refundSent", "Provider", {
+    booking,
+    method: "cash",
+    sent: true,
+  });
+  assert.equal(data.requests[0].ledger.length, 3);
+  assert.equal(first.requests.length, 0);
+  assert.equal(first.items[2].state, "ready");
+  await assert.rejects(change(null, "shared:pune:v1", {}, undefined, first), {
+    code: 403,
+  });
+});

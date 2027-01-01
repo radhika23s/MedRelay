@@ -24,6 +24,10 @@ const listing = {
 function setup(config = {}) {
   const { db, sql } = database(),
     c = { MEDRELAY_ADMIN_EMAIL: admin.email, ...config };
+  for (const u of [ngo, alice, bob])
+    sql
+      .prepare("INSERT INTO members VALUES(?,?,?,'approved',?)")
+      .run(u.userId, crypto.randomUUID(), u.email, Date.now());
   const get = (u) => networkRead(db, u, c);
   const act = async (u, action, extra = {}, send) =>
     networkChange(
@@ -420,4 +424,120 @@ test("cancel before pickup leaves no payment or redeemable code", async () => {
     }),
   );
   assert.deepEqual((await get(alice)).requests[0].ledger, []);
+});
+
+test("new members cannot read or book until approval and revocation invalidates pickup", async () => {
+  const { act, get, unit } = setup(),
+    stranger = user("applicant");
+  const { item } = await unit();
+  assert.equal((await get(stranger)).gate, "new");
+  await assert.rejects(act(stranger, "request", { item, days: 3 }), {
+    code: 403,
+  });
+  await act(stranger, "join");
+  await assert.rejects(act(stranger, "join"), { code: 409 });
+  const pending = await get(stranger);
+  assert.equal(pending.gate, "pending");
+  assert.equal(pending.items.length, 0);
+  assert.equal(pending.network, undefined);
+  const target = (await get(admin)).network.members.find(
+    (p) => p.email === stranger.email,
+  ).id;
+  assert.deepEqual((await get(alice)).network.members, []);
+  await assert.rejects(act(stranger, "allowMember", { target }), { code: 403 });
+  await assert.rejects(act(ngo, "allowMember", { target }), { code: 403 });
+  await act(admin, "allowMember", { target });
+  const booking = (await act(stranger, "request", { item, days: 3 })).data
+    .requests[0].id;
+  await act(ngo, "approve", { item, booking });
+  const pin = (await act(stranger, "issue", { item, booking })).data.requests[0]
+    .pin;
+  await act(admin, "blockMember", { target });
+  assert.equal((await get(stranger)).gate, "blocked");
+  await assert.rejects(act(stranger, "issue", { item, booking }), {
+    code: 403,
+  });
+  await assert.rejects(
+    act(ngo, "handover", { item, booking, pin, checked: true }),
+  );
+  await act(admin, "allowMember", { target });
+  assert.equal((await get(stranger)).requests[0].pin, "");
+});
+test("blocking a provider removes inventory and requires separate reinstatement", async () => {
+  const { act, get, unit } = setup();
+  const { target } = await unit();
+  const account = (await get(admin)).network.members.find(
+    (m) => m.email === ngo.email,
+  ).id;
+  await act(admin, "blockMember", { target: account });
+  assert.equal((await get(alice)).items.length, 0);
+  await assert.rejects(act(admin, "accept", { target }), { code: 409 });
+  await act(admin, "allowMember", { target: account });
+  assert.equal((await get(alice)).items.length, 0);
+  await act(admin, "accept", { target });
+  assert.equal((await get(alice)).items.length, 1);
+});
+
+test("network recovery retains durable history, strips PINs and requires fresh membership approval", async () => {
+  const { capture, restoreEmpty, checkpoint, catalogue, verifiedCopy } =
+    await import("../lib/recovery.ts");
+  const { db, act, reserve } = setup();
+  const { b, pin } = await reserve("Rental");
+  await act(ngo, "handover", {
+    ...b,
+    pin,
+    method: "cash",
+    received: true,
+    checked: true,
+  });
+  await act(ngo, "return", b);
+  await act(ngo, "inspect", { item: b.item, checked: true, cleaned: true });
+  const booking = (await act(bob, "request", { item: b.item, days: 2 })).data
+    .requests[0].id;
+  const other = { item: b.item, booking };
+  await act(ngo, "approve", other);
+  await act(bob, "issue", other);
+  await read(db, "practice");
+  let stored;
+  const bucket = {
+    list: async () => ({ objects: [stored] }),
+    head: async () => stored,
+    put: async (key, payload, { customMetadata }) =>
+      (stored = {
+        key,
+        json: async () => JSON.parse(payload),
+        customMetadata,
+        etag: "example",
+      }),
+    get: async () => stored,
+  };
+  await checkpoint(db, bucket);
+  const [metadata] = await catalogue(bucket);
+  const snapshot = await verifiedCopy(bucket, metadata.key);
+  assert.equal(snapshot.records.requests.length, 2);
+  assert.equal(snapshot.records.equipment.length, 1);
+  assert.ok(snapshot.records.requests.every((r) => r.pin === ""));
+  assert.equal(snapshot.records.payment_log[0].amount, 100);
+  const fresh = database();
+  await restoreEmpty(fresh.db, snapshot);
+  const recovered = await capture(fresh.db);
+  for (const key of Object.keys(snapshot.records)) {
+    if (key !== "members")
+      assert.deepEqual(
+        recovered.records[key].map((r) => ({ ...r })),
+        snapshot.records[key],
+      );
+  }
+  assert.ok(recovered.records.members.every((m) => m.state === "pending"));
+  assert.equal((await networkRead(fresh.db, alice, {})).gate, "pending");
+  await assert.rejects(restoreEmpty(fresh.db, snapshot));
+  assert.equal((await capture(fresh.db)).revision, snapshot.revision);
+  const broken = structuredClone(snapshot);
+  broken.records.audit.pop();
+  await assert.rejects(restoreEmpty(database().db, broken));
+  const blank = database();
+  const duplicate = structuredClone(snapshot);
+  duplicate.records.payment_log.push(duplicate.records.payment_log[0]);
+  await assert.rejects(restoreEmpty(blank.db, duplicate));
+  assert.equal((await capture(blank.db)).records.members.length, 0);
 });

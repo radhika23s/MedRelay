@@ -1274,3 +1274,10 @@ footer a {
   dialog:has(.receipt) button, dialog:has(.receipt) form,dialog:has(.receipt) .panel > .stack > :not(article), dialog:has(.receipt) [role="alert"] {display:none}
   body:has(.receipt) :is(main,header,footer,nav):not(:has(dialog)) {display:none}
 }
+.accessPage{padding:40px 0;max-width:min(90vw,540px)}
+.accessPage a{text-decoration:none}
+.accessPage section{margin-top:8vh;padding:clamp(20px,5vw,40px);background:white;border:1px solid var(--line);border-radius:24px}
+.accessPage section>svg{color:var(--teal)}
+.accessPage h1{font-size:clamp(30px,5vw,44px);line-height:1.1}
+.accessPage .primary{display:flex;align-items:center;justify-content:center}
+.accessPage a.text,.account a.text{color:var(--teal);text-decoration:underline}

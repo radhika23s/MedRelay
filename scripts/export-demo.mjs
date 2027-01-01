@@ -40,7 +40,7 @@ for (const path of [
 ])
   collect(path);
 entries["MedRelay/.openai/hosting.json"] = strToU8(
-  JSON.stringify({ d1: "DB", r2: null }),
+  JSON.stringify({ d1: "DB", r2: "BUCKET" }),
 );
 entries["MedRelay/.github/workflows/checks.yml"] = new Uint8Array(
   readFileSync(".github/workflows/checks.yml"),

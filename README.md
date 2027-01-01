@@ -4,12 +4,16 @@ A community equipment bank for Pune. Borrowers request a free loan, rental or do
 
 ![Wheelchair journey through Pune](public/hero.webp)
 
-## Two spaces
+[Open the public demo](https://medrelay-pune.broadchord512.chatgpt.site/) · [Request access to the Pune network](https://medrelay-pune.broadchord512.chatgpt.site/network)
+
+## Access
 
 | Path | Purpose |
 | --- | --- |
-| `/` | Practice with twelve sample listings in an isolated workspace. One person controls both sides. |
-| `/network` | Invite-only pilot. Separate accounts share approved listings. New networks start empty. |
+| `/` | Public practice with twelve sample listings. Actions stay in the current tab and reset on reload. No account is required. |
+| `/network` | Sign in and request membership. An administrator approves each member before listing or booking data is shared. New networks start empty. |
+| `/practice` | Approved members can use a separate saved practice workspace with their previous sample data. |
+| `/api/recovery` | Administrator-only snapshot management. This endpoint returns metadata and verification results. |
 | `/api/health` | Signed-in database readiness check. Returns 200 for the expected tables or 503 when unavailable. |
 
 The pilot is designed for a small invited group. Use fictional data for evaluation. Keep diagnoses, patient details, prescriptions and home addresses out of all forms. Item images are illustrations. Google Maps links open a neighbourhood search. Distances are approximate centre-to-centre distances.
@@ -30,16 +34,19 @@ Open the address printed by the dev server. The local runner uses a development 
 ```sh
 npm run typecheck
 npm test
+npm run test:load
 npm audit
 ```
 
 The tests use the migration SQL with a transactional SQLite adapter. They exercise synthetic identities, booking conflicts, code expiry, permissions, checkout validation and email retry. External calls use test doubles. CI installs from the lockfile, type-checks, tests, builds, checks repeat migration runs and audits dependencies.
 
+The load script exercises the service locally with 40 synthetic accounts, 200 items and 500 historical requests. It checks 200 inventory reads and requires exactly one success and 39 conflicts when all accounts try to reserve one item at the same revision. Timing reflects the local SQLite adapter. It excludes the hosted gateway, network latency, remote storage and email.
+
 ## Walkthrough
 
 1. Try practice mode. Request a wheelchair, open Provider to approve it and simulate a neighbour waiting. Show the code in My requests. Confirm pickup, record a return and inspect the chair. The next request moves to review.
-2. In the network, the operator can open a MedRelay community desk under Admin review. Use a public collection point and opening hours.
-3. An invited organisation signs in with a different account, opens Account & NGO access and submits its name and public pickup point. An administrator independently checks its identity and location before accepting it. Suspension pauses listings and handovers.
+2. Select Join Pune network and sign in. The operator opens Admin review → Member access to decide requests and can open a MedRelay community desk. Use a public collection point and opening hours.
+3. An approved member representing an organisation signs in with a different account, opens Account & NGO access and submits its name and public pickup point. An administrator independently checks its identity and location before accepting it. Suspension pauses listings and handovers.
 4. The provider lists one physical unit at a time. A different member requests it. The provider approves it. The borrower generates a ten-minute code at pickup. The provider receives a short booking reference and checks the code in person. Five pickup attempts per booking are allowed in a ten-minute window.
 5. Free loans return for inspection. Donations leave the catalogue permanently. Each listing can have one pending, approved or active reservation. Others can queue for a loan.
 
@@ -62,7 +69,7 @@ Cash works by default. No payment gateway or identity documents are needed to ru
 
 ## Operations
 
-Keep settings in the hosting secret manager. Never commit credentials. The hosting gateway must enforce invitation access and replace client-supplied identity headers. The public source package contains no project identifier, sessions or live database.
+Keep settings in the hosting secret manager. Never commit credentials. The hosting gateway must replace client-supplied identity headers. Only the public practice page operates without a server identity. Membership is enforced again on every network operation. The administrator can block a member and suspend their listings. Restoring provider status requires a separate review. The public source package contains no project identifier, sessions or live database.
 
 | Setting | Behaviour |
 | --- | --- |
@@ -74,14 +81,24 @@ Keep settings in the hosting secret manager. Never commit credentials. The hosti
 
 Optional Razorpay checkout uses one merchant account. The server calculates INR in paise from the original rate and duration after handover. It retrieves or creates a Payment Link by booking reference and checks its paid amount on explicit refresh. A browser redirect cannot mark a payment complete. Test and live listings stay separate. Returns remain possible even during payment outages. The operator must reconcile unpaid invoices. There are no automatic provider payouts, refunds or settlement webhooks.
 
+Activity polling runs every 30 seconds while the network tab is visible. Optional generic browser alerts can also check in the background while the tab is open, subject to browser restrictions. Browser permission is requested only after opt-in.
+
 Email notifications are generic. The database outbox retries on subsequent network writes, up to five attempts within 24 hours. Unsubscribing clears queued messages. Without traffic, delivery can be delayed. Monitor queue depth before relying on email.
 
-## Release checklist
+## Backup and recovery
+
+- Approved network writes trigger a best-effort private R2 snapshot after the database commit. The latest copy for each of seven rotating UTC day slots is retained until overwritten. Idle slots may be older than a week. Pending membership requests alone do not trigger a backup.
+- Open Admin review → Network backups. Compare the current revision to the latest copy, use Back up now if needed and select Verify. Investigate snapshot_failed and snapshot_storage_missing in Worker logs. The snapshot size guard is 12 MB. A committed booking remains valid if its snapshot fails.
+- Snapshots contain member emails, provider payment addresses, shared inventory, saved items, requests, audit and payment records. Keep the bucket private. Practice data, pickup codes, subscription settings, mail queues and throttle counters are excluded.
+- For disaster recovery, restrict the audience, pause writes and preserve the original database. Use an empty migrated shared database attached to the same private bucket and identity gateway. In Network backups verify the chosen revision, then restore and confirm. Recovery is transactional and refuses a populated network. Recheck membership and provider records, reapprove members, regenerate pickup codes and reconcile outstanding payments before reopening.
+- The automated recovery drill uses synthetic users, SQLite and an in-memory bucket. It checks a valid restore, a nonempty target, missing audit history and rollback after a duplicate payment record. Do a separate hosted drill before relying on it for real transactions.
+
+## Operator checklist for real equipment
 
 - Verify two independent hosted sign-ins and one approved organisation using synthetic data. Try a suspended provider, a stale request and a repeated pickup. Check that the old demo remains isolated.
 - Before taking money, verify the provider, pricing, refund process and reconciliation procedure. Test any optional payment channel separately, including pending and failed transactions. Confirm the sender domain and test opt-in delivery.
-- Establish a retention and deletion schedule, backup and restore drill, operator escalation, privacy review and equipment inspection procedures. Test load with realistic inventory sizes. Listings and account histories currently load as a whole.
-- Keep access restricted until those checks pass. For an incident, suspend the affected provider or restrict access at the gateway, disable optional integrations, reconcile pending transactions and restore the last compatible Worker. Preserve migration history and verify readiness before reopening.
+- Agree a retention and deletion schedule, hosted restore drill, operator escalation, independent security review, privacy review and equipment inspection procedures. Test load with realistic inventory sizes. Listings and account histories currently load as a whole.
+- Keep shared bookings approval-only. For an incident, suspend the affected provider or restrict access at the gateway, disable optional integrations, reconcile pending transactions and restore the last compatible Worker. Preserve migration history and verify readiness before reopening.
 
 ## Attribution
 

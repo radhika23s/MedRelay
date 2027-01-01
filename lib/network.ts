@@ -17,6 +17,7 @@ import {
 } from "./integrations.ts";
 import {
   type Item,
+  type Member,
   type Booking,
   type Provider,
   type EventRow,
@@ -25,7 +26,7 @@ import {
 const billing = (c: Config) =>
   paymentMode(c) === "off" ? "manual" : paymentMode(c);
 type User = { userId: string; email: string };
-const admin = (u: User, c: Config) =>
+export const admin = (u: User, c: Config) =>
   !!c.MEDRELAY_ADMIN_EMAIL &&
   u.email.toLowerCase() === c.MEDRELAY_ADMIN_EMAIL.trim().toLowerCase();
 const query =
@@ -36,6 +37,26 @@ function rows<T>(r: D1Result) {
   return r.results as T[];
 }
 
+const gate = (state: Data["gate"]): Data => ({
+  gate: state,
+  items: [],
+  requests: [],
+  events: [],
+  saved: [],
+  revision: 0,
+});
+export async function memberState(
+  db: D1Database,
+  u: User,
+  c: Config,
+): Promise<Member["state"] | "new"> {
+  ensure(u?.userId && u.email, "Sign in required.", 401);
+  if (admin(u, c)) return "approved";
+  const [r] = await db.batch([
+    query(db)("SELECT state FROM members WHERE member=?", u.userId),
+  ]);
+  return r.results.length ? rows<Member>(r)[0].state : "new";
+}
 // Scope the SQL projections before serializing. A provider never receives a borrower's pickup code.
 export async function networkRead(
   db: D1Database,
@@ -46,7 +67,9 @@ export async function networkRead(
   const id = u.userId,
     q = query(db),
     root = admin(u, c);
-  const [i, b, e, s, m, a, p, v] = await db.batch([
+  const access = await memberState(db, u, c);
+  if (access !== "approved") return gate(access);
+  const [i, b, e, s, m, a, p, v, people, permission] = await db.batch([
     q(
       `SELECT e.id,e.title,e.kind,e.area,e.mode,e.rate,e.notes,e.condition,e.provider,e.created,e.state,t.billing,p.point,COALESCE(s.deposit,0) deposit,
  p.owner=? AS managed,p.status!='approved' AS paused,
@@ -90,7 +113,13 @@ export async function networkRead(
     ),
     q("SELECT 1 FROM alerts WHERE member=?", id),
     q("SELECT MAX(revision) rev FROM events WHERE workspace=?", W),
+    q(
+      "SELECT id,email,state,created FROM members WHERE ?=1 ORDER BY state='pending' DESC,created DESC",
+      +root,
+    ),
+    q("SELECT 1 FROM members WHERE member=? AND state='approved'", id),
   ]);
+  if (!root && !permission.results.length) return gate("blocked");
   const items = rows<Item>(i).map((t) => ({
     ...t,
     managed: !!t.managed,
@@ -111,6 +140,7 @@ export async function networkRead(
     revision: Number(rows<{ rev: number }>(v)[0].rev) || 0,
     network: {
       admin: root,
+      members: rows<Member>(people),
       membership: rows<Provider>(m)[0],
       applications: rows<Provider>(a),
       mail: mailEnabled(c),
@@ -188,13 +218,35 @@ export async function networkChange(
     id = u.userId,
     now = Date.now(),
     mode = billing(c);
-  await limit(db, "write:" + id, 35, 60000);
+
   const parsed = payload.safeParse(body);
   ensure(parsed.success, "Check the form fields.", 400);
   const a = parsed.data,
     op = a.action;
+  const permission = await memberState(db, u, c);
+  if (op === "join") {
+    ensure(permission === "new", "An access decision already exists.");
+    const [applied] = await db.batch([
+      q(
+        "INSERT OR IGNORE INTO members(member,id,email,state,created) SELECT ?,?,?,'pending',? WHERE (SELECT count(*) FROM members WHERE state='pending')<500 RETURNING id",
+        id,
+        crypto.randomUUID(),
+        u.email,
+        now,
+      ),
+    ]);
+    ensure(
+      applied.results.length,
+      "Applications are paused. Try again later.",
+      429,
+    );
+    return { data: gate("pending"), message: "Access requested" };
+  }
+  ensure(permission === "approved", "Network approval required.", 403);
+  await limit(db, "write:" + id, 35, 60000);
   // The event revision fences the membership snapshot and all inventory writes in one transaction.
   const d = await networkRead(db, u, c);
+  ensure(!d.gate, "Network approval required.", 403);
   ensure(d.revision === a.revision, "Inventory changed. Please refresh.");
   const me = d.network?.membership,
     root = admin(u, c);
@@ -209,7 +261,38 @@ export async function networkChange(
     actor = "Borrower",
     message = "",
     paymentUrl: string | undefined;
-  if (op === "apply" || op === "desk") {
+  if (op === "allowMember" || op === "blockMember") {
+    ensure(root, "Administrator access required.", 403);
+    const person = await first<Member & { member: string }>(
+      "SELECT * FROM members WHERE id=?",
+      a.target || "",
+    );
+    ensure(person && person.member !== id, "Unknown account.", 404);
+    const state = op === "allowMember" ? "approved" : "blocked";
+    ensure(person.state !== state, "Access already updated.");
+    actor = "Admin";
+    item = person.id;
+    recipient = person.member;
+    run("UPDATE members SET state=? WHERE id=?", state, person.id);
+    if (state === "blocked") {
+      run(
+        "UPDATE providers SET status='suspended' WHERE owner=? AND status='approved'",
+        person.member,
+      );
+      run("DELETE FROM alerts WHERE member=?", person.member);
+      run("DELETE FROM outbox WHERE member=?", person.member);
+      run(
+        "DELETE FROM pickup WHERE booking IN (SELECT r.id FROM requests r JOIN custody t ON t.item=r.item WHERE r.workspace=? AND (r.borrower=? OR t.owner=?))",
+        W,
+        person.member,
+        person.member,
+      );
+    }
+    message =
+      state === "approved"
+        ? "Network access approved"
+        : "Network access blocked";
+  } else if (op === "apply" || op === "desk") {
     ensure((op === "desk") === root, "Use a separate provider account.", 403);
     ensure(!me || me.status === "rejected", "You already applied.");
     ensure(
@@ -254,6 +337,14 @@ export async function networkChange(
         (provider.status === "approved" && op === "suspend") ||
         (provider.status === "suspended" && op === "accept"),
     );
+    if (op === "accept")
+      ensure(
+        await first(
+          "SELECT 1 FROM members WHERE member=? AND state='approved'",
+          provider.owner,
+        ),
+        "Approve this member first.",
+      );
     const state =
       op === "accept"
         ? "approved"

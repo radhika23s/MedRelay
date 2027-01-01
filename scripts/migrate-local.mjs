@@ -36,6 +36,7 @@ for (const path of readdirSync("drizzle")
     "0000": "equipment",
     "0001": "providers",
     "0002": "payment_log",
+    "0003": "members",
   }[path.slice(0, 4)];
   if (!marker) throw Error("Register new migration in local runner");
   if (!names.includes(marker)) console.log(run("--file", "drizzle/" + path));

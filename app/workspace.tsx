@@ -40,6 +40,7 @@ import {
 } from "../lib/model";
 import { manual, due, paymentQR, paymentStatus } from "../lib/payments";
 import { RentalTotal, Receipt } from "./receipt";
+import { Access, Review, Recovery } from "./access";
 import QRCode from "../vendor/qr.mjs";
 
 const labels: Record<string, string> = {
@@ -221,7 +222,7 @@ function AddForm({
       <p>
         {network
           ? "Use your registered pickup point. Keep patient and personal details out of listings."
-          : "List one item for pickup. Use fictional details in this private demo."}
+          : "List one item for pickup. Use fictional details in this demo."}
       </p>
       <div className="pair">
         <Select label="Equipment" value={kind} set={setKind} options={types} />
@@ -316,7 +317,14 @@ function AddForm({
   );
 }
 
-export default function Workspace({ shared }: { shared: boolean }) {
+export default function Workspace({
+  shared,
+  savedPractice = false,
+}: {
+  shared: boolean;
+  savedPractice?: boolean;
+}) {
+  const guest = !shared && !savedPractice;
   const api = shared ? "/api/relay?network=1" : "/api/relay";
   const [receiptId, setReceiptId] = useState("");
   const [checkoutURL, setCheckoutURL] = useState("");
@@ -329,7 +337,7 @@ export default function Workspace({ shared }: { shared: boolean }) {
   const [data, setData] = useState<Data>(
     shared ? { ...empty, items: [] } : empty,
   );
-  const [ready, setReady] = useState(false),
+  const [ready, setReady] = useState(guest),
     [busy, setBusy] = useState(false);
   const [tab, setTab] = useState("Explore"),
     [modal, setModal] = useState("");
@@ -346,6 +354,46 @@ export default function Workspace({ shared }: { shared: boolean }) {
   const [toast, setToast] = useState(""),
     [error, setError] = useState(""),
     [loadError, setLoadError] = useState("");
+  const [notifyHere, setNotifyHere] = useState(false);
+  const latestActivity = useRef<{ event: number; pending: string[] } | null>(
+    null,
+  );
+  useEffect(() => {
+    if (!shared || !data.network) {
+      latestActivity.current = null;
+      return;
+    }
+    const next = {
+      event: data.events[0]?.revision || 0,
+      pending: data.network.members
+        .filter((m) => m.state === "pending")
+        .map((m) => m.id),
+    };
+    const last = latestActivity.current;
+    latestActivity.current = next;
+    if (!last) return;
+    const newMember = next.pending.some((id) => !last.pending.includes(id));
+    if (!newMember && next.event <= last.event) return;
+    const message = newMember
+      ? "New membership request in Admin review"
+      : "New activity in your MedRelay account";
+    if (!busy) setToast(message);
+    if (
+      notifyHere &&
+      document.hidden &&
+      "Notification" in window &&
+      Notification.permission === "granted"
+    ) {
+      try {
+        new Notification("MedRelay", {
+          body: message,
+          tag: "medrelay-activity",
+        });
+      } catch {
+        /* in-app activity remains available */
+      }
+    }
+  }, [data, shared, notifyHere, busy]);
   const [notice, setNotice] = useState(0);
   const { items, requests, events, saved, revision } = data;
   const net = data.network;
@@ -441,11 +489,17 @@ export default function Workspace({ shared }: { shared: boolean }) {
     show(b.item, "receipt");
   };
   function accept(d: Data) {
-    setData((old) => (old.revision > d.revision ? old : d));
+    if (d.gate) {
+      setModal("");
+      setCheckoutURL("");
+      setTab("Explore");
+    }
+    setData(d);
     setReady(true);
     setLoadError("");
   }
   async function refresh() {
+    if (guest) return;
     const token = ++seq.current;
     try {
       const res = await fetch(api, { cache: "no-store" });
@@ -455,11 +509,15 @@ export default function Workspace({ shared }: { shared: boolean }) {
         message: string;
       };
       if (token !== seq.current) return;
+      if (res.status === 401 || (savedPractice && res.status === 403)) {
+        accept({ ...empty, items: [], gate: "signin" });
+        return;
+      }
       if (!res.ok) throw Error(j.error);
       accept(j.data);
     } catch (e) {
       if (token !== seq.current) return;
-      if (shared) {
+      if (!guest) {
         setData({ ...empty, items: [] });
         setModal("");
         setCheckoutURL("");
@@ -475,12 +533,18 @@ export default function Workspace({ shared }: { shared: boolean }) {
     }
   }
   useEffect(() => {
+    if (guest) return;
     refresh();
-    const t = setInterval(() => {
-      if (!document.hidden) refresh();
-    }, 30000);
-    return () => clearInterval(t);
-  }, []);
+    const update = () => {
+      if (!document.hidden || notifyHere) refresh();
+    };
+    const t = setInterval(update, 30000);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [notifyHere]);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(""), 3800);
@@ -498,6 +562,21 @@ export default function Workspace({ shared }: { shared: boolean }) {
       )
         ? "Borrower"
         : "Provider";
+      if (guest) {
+        const { change } = await import("../lib/service");
+        const result = await change(
+          null,
+          "guest",
+          { revision, actor, action, ...fields },
+          undefined,
+          data,
+        );
+        accept(result.data!);
+        setToast(result.message);
+        if (view) go(view);
+        else if (action !== "save") setModal("");
+        return;
+      }
       const res = await fetch(api, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-MedRelay": "1" },
@@ -514,6 +593,13 @@ export default function Workspace({ shared }: { shared: boolean }) {
         throw Error(j.error);
       }
       ++seq.current;
+      if (j.data.network)
+        latestActivity.current = {
+          event: j.data.events[0]?.revision || 0,
+          pending: j.data.network.members
+            .filter((m) => m.state === "pending")
+            .map((m) => m.id),
+        };
       accept(j.data);
       setNow(Date.now());
       if (j.paymentUrl) {
@@ -651,6 +737,16 @@ export default function Workspace({ shared }: { shared: boolean }) {
       );
   };
   const hold = selected && state !== "available";
+  if (data.gate)
+    return (
+      <Access
+        state={data.gate}
+        busy={disabled}
+        error={error}
+        refresh={refresh}
+        join={() => act("join")}
+      />
+    );
   return (
     <>
       <header>
@@ -670,7 +766,8 @@ export default function Workspace({ shared }: { shared: boolean }) {
               }}
             >
               <Bell />
-              {notice < (events[0]?.revision || 0) && <i />}
+              {(notice < (events[0]?.revision || 0) ||
+                net?.members.some((m) => m.state === "pending")) && <i />}
             </button>
             {listButton}
             <button
@@ -688,20 +785,27 @@ export default function Workspace({ shared }: { shared: boolean }) {
           <strong>
             {shared
               ? "Pune network · Pilot"
-              : "Practice mode · Sample listings"}
+              : guest
+                ? "Public demo · Resets on reload"
+                : "Saved practice · Sample listings"}
           </strong>
           <div>
+            {savedPractice && <a href="/">Public demo</a>}
             {shared && (
               <button
                 disabled={!net}
                 className="text"
                 onClick={() => open("account")}
               >
-                {net?.admin ? "Admin review" : "Account & NGO access"}
+                {net?.admin
+                  ? "Admin review (" +
+                    net.members.filter((m) => m.state === "pending").length +
+                    ")"
+                  : "Account & NGO access"}
               </button>
             )}
             <a href={shared ? "/" : "/network"}>
-              {shared ? "Open demo" : "Open shared network"}
+              {shared ? "Open demo" : "Join Pune network"}
             </a>
           </div>
         </div>
@@ -1253,6 +1357,13 @@ export default function Workspace({ shared }: { shared: boolean }) {
           )}
           {modal === "account" && net && (
             <div className="stack account">
+              <a className="text" href="/practice">
+                Open my saved practice workspace
+              </a>
+              {net.admin && (
+                <Review members={net.members} act={act} disabled={disabled} />
+              )}
+              {net.admin && <Recovery revision={revision} />}
               <h3>
                 {net.admin ? "MedRelay community desk" : "Provider access"}
               </h3>
@@ -1400,11 +1511,43 @@ export default function Workspace({ shared }: { shared: boolean }) {
                   </p>
                 </>
               )}
+              <h3>Activity notifications</h3>
+              <p>
+                The bell shows your activity. Optional browser alerts work while
+                this tab stays open and your browser supports notifications.
+              </p>
+              <button
+                className="outline"
+                onClick={async () => {
+                  if (notifyHere) {
+                    setNotifyHere(false);
+                    return;
+                  }
+                  try {
+                    if (
+                      "Notification" in window &&
+                      (await Notification.requestPermission()) === "granted"
+                    ) {
+                      const check = new Notification("MedRelay", {
+                        body: "Alerts enabled for this tab.",
+                      });
+                      setTimeout(() => check.close(), 4500);
+                      setNotifyHere(true);
+                      return;
+                    }
+                  } catch {}
+                  setError(
+                    "Browser notifications unavailable. Updates are still visible under Activity.",
+                  );
+                }}
+              >
+                {notifyHere ? "Turn off tab alerts" : "Enable browser alerts"}
+              </button>
               <h3>Email updates</h3>
               <p>
                 {net.mail
                   ? "Get a generic activity alert at your sign-in email via Resend."
-                  : "Email is off. Check the bell for updates."}
+                  : "Email delivery is off. Activity updates are available here."}
               </p>
               {(net.mail || net.subscribed) && (
                 <button
@@ -1494,8 +1637,8 @@ export default function Workspace({ shared }: { shared: boolean }) {
             <div className="stack">
               <p>
                 Sign in through ChatGPT to use your account. Registration and
-                password recovery are managed there. Only invited members can
-                join this pilot.
+                password recovery are managed there. Access requires
+                administrator approval.
               </p>
               <p>
                 Approved organisations list equipment. Request an item and check
@@ -1513,9 +1656,9 @@ export default function Workspace({ shared }: { shared: boolean }) {
           {modal === "about" && !shared && (
             <div className="stack">
               <p>
-                This private sandbox uses sample Pune listings and illustrative
-                photos. No equipment is actually reserved and no money changes
-                hands. Please use fictional details.
+                This practice workspace uses sample Pune listings and
+                illustrative photos. No equipment is actually reserved and no
+                money changes hands. Please use fictional details.
               </p>
               <h3>Try a complete handover</h3>
               <p>
@@ -1526,7 +1669,7 @@ export default function Workspace({ shared }: { shared: boolean }) {
                 For loans and rentals, record a return and complete the
                 inspection to release the equipment. You can simulate a
                 neighbour waiting in the Provider view. Both views share the
-                same private demo account.
+                same simulated inventory.
               </p>
               <button className="primary" onClick={() => go("Explore")}>
                 Explore equipment
