@@ -1,0 +1,77 @@
+import {
+  sqliteTable,
+  text,
+  integer,
+  primaryKey,
+  uniqueIndex,
+  index,
+} from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+
+export const equipment = sqliteTable(
+  "equipment",
+  {
+    workspace: text().notNull(),
+    id: text().notNull(),
+    title: text().notNull(),
+    kind: integer().notNull(),
+    area: text().notNull(),
+    provider: text().notNull(),
+    mode: text().notNull(),
+    rate: integer().notNull(),
+    notes: text().notNull(),
+    condition: text().notNull(),
+    state: text().notNull(),
+    created: integer().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.workspace, t.id] })],
+);
+
+export const requests = sqliteTable(
+  "requests",
+  {
+    workspace: text().notNull(),
+    id: text().notNull(),
+    item: text().notNull(),
+    borrower: text().notNull(),
+    days: integer().notNull(),
+    status: text().notNull(),
+    pin: text().notNull(),
+    created: integer().notNull(),
+    picked: integer(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.workspace, t.id] }),
+    uniqueIndex("single_reservation")
+      .on(t.workspace, t.item)
+      .where(sql`status IN ('requested','approved','active')`),
+    uniqueIndex("single_request")
+      .on(t.workspace, t.item, t.borrower)
+      .where(sql`status IN ('requested','approved','active','waiting')`),
+  ],
+);
+
+export const saved = sqliteTable(
+  "saved",
+  {
+    workspace: text().notNull(),
+    item: text().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.workspace, t.item] })],
+);
+
+export const events = sqliteTable(
+  "events",
+  {
+    workspace: text().notNull(),
+    revision: integer().notNull(),
+    item: text().notNull(),
+    actor: text().notNull(),
+    action: text().notNull(),
+    created: integer().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.workspace, t.revision] }),
+    index("activity").on(t.workspace, t.created),
+  ],
+);
