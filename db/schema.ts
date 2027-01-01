@@ -75,3 +75,48 @@ export const events = sqliteTable(
     index("activity").on(t.workspace, t.created),
   ],
 );
+export const providers = sqliteTable("providers", {
+  id: text().primaryKey(),
+  owner: text().notNull().unique(),
+  email: text().notNull(),
+  name: text().notNull(),
+  point: text().notNull(),
+  status: text().notNull(),
+});
+export const custody = sqliteTable("custody", {
+  item: text().primaryKey(),
+  owner: text().notNull(),
+  billing: text().notNull(),
+});
+export const pickup = sqliteTable("pickup", {
+  booking: text().primaryKey(),
+  expires: integer().notNull(),
+});
+export const audit = sqliteTable("audit", {
+  revision: integer().primaryKey(),
+  member: text().notNull(),
+  recipient: text(),
+});
+export const limits = sqliteTable("limits", {
+  key: text().primaryKey(),
+  start: integer().notNull(),
+  hits: integer().notNull(),
+});
+export const receipts = sqliteTable("receipts", {
+  booking: text().primaryKey(),
+  link: text().notNull().unique(),
+  amount: integer().notNull(),
+  mode: text().notNull(),
+  paid: integer().notNull(),
+});
+export const alerts = sqliteTable("alerts", {
+  member: text().primaryKey(),
+  email: text().notNull(),
+});
+export const outbox = sqliteTable("outbox", {
+  id: text().primaryKey(),
+  member: text().notNull(),
+  created: integer().notNull(),
+  tried: integer().notNull(),
+  attempts: integer().notNull(),
+});

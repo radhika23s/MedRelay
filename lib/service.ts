@@ -67,7 +67,7 @@ export class Problem extends Error {
     this.code = code;
   }
 }
-function ensure(
+export function ensure(
   ok: unknown,
   message = "This action is unavailable.",
   code = 409,
@@ -102,14 +102,14 @@ export async function read(db: D1Database, w: string): Promise<Data> {
       "SELECT id,title,kind,area,provider,mode,rate,notes,condition,state,created FROM equipment WHERE workspace=? ORDER BY created DESC,id",
     ),
     query(
-      "SELECT id,item,borrower,days,status,CASE WHEN status='approved' THEN pin ELSE '' END AS pin,created,picked FROM requests WHERE workspace=? ORDER BY created DESC,id DESC",
+      "SELECT id,item,borrower,days,status,CASE WHEN status='approved' THEN pin ELSE '' END AS pin,created,picked FROM requests WHERE workspace=? ORDER BY created DESC,rowid DESC",
     ),
     query(
       "SELECT revision,item,actor,action,created FROM events WHERE workspace=? ORDER BY revision DESC LIMIT 60",
     ),
     query("SELECT item FROM saved WHERE workspace=?"),
   ]);
-  if (!i.results.length) {
+  if (w !== NETWORK && !i.results.length) {
     const items = seed();
     await db.batch(items.map((it) => itemSQL(db, w, it)));
     return { items, requests: [], events: [], saved: [], revision: 0 };
@@ -123,11 +123,27 @@ export async function read(db: D1Database, w: string): Promise<Data> {
     revision: events[0]?.revision ?? 0,
   };
 }
-function code() {
+export function code() {
   const v = crypto.getRandomValues(new Uint32Array(1))[0];
   return String(100000 + (v % 900000));
 }
-export async function change(db: D1Database, w: string, body: unknown) {
+export const NETWORK = "shared:pune:v1";
+type Session = {
+  id: string;
+  org?: string;
+  owner?: string;
+  payment: string;
+  expires?: number;
+  saved: string[];
+  mail: boolean;
+};
+export async function change(
+  db: D1Database,
+  w: string,
+  body: unknown,
+  session?: Session,
+) {
+  ensure((w === NETWORK) === Boolean(session), "Access denied.", 403);
   const parsed = schema.safeParse(body);
   ensure(parsed.success, "Check the form fields and try again.", 400);
   const a = parsed.data;
@@ -147,6 +163,24 @@ export async function change(db: D1Database, w: string, body: unknown) {
     "Use the correct workspace view.",
     403,
   );
+  if (session) {
+    ensure(a.action !== "queue", "Simulation disabled.", 403);
+    if (provider)
+      ensure(
+        session.org &&
+          (a.action === "add"
+            ? a.listing?.provider === session.org
+            : session.owner === session.id),
+        "Only the registered provider may do that.",
+        403,
+      );
+    if (a.action === "request")
+      ensure(
+        session.owner !== session.id,
+        "Cannot request your own item.",
+        403,
+      );
+  }
   const d = await read(db, w),
     now = Date.now();
   ensure(
@@ -154,7 +188,7 @@ export async function change(db: D1Database, w: string, body: unknown) {
     "Inventory changed. Check the latest status and retry.",
   );
   ensure(
-    d.events.filter((e) => now - e.created < 60000).length < 50,
+    session || d.events.filter((e) => now - e.created < 60000).length < 50,
     "Too many updates. Wait a minute.",
     429,
   );
@@ -163,6 +197,10 @@ export async function change(db: D1Database, w: string, body: unknown) {
     statements.push(db.prepare(q).bind(...values));
   }
   let key = a.item || "";
+  const borrowerId = session?.id || "You",
+    savedKey = session ? "member:" + session.id : w;
+  let recipient: string | null = null;
+  const notify = new Set<string>();
   let log = "";
   if (a.action === "add") {
     const l = a.listing;
@@ -172,6 +210,19 @@ export async function change(db: D1Database, w: string, body: unknown) {
       400,
     );
     key = crypto.randomUUID();
+    if (session) {
+      ensure(
+        l.mode !== "Rental" || session.payment !== "off",
+        "Payment service unavailable.",
+        503,
+      );
+      run(
+        "INSERT INTO custody VALUES(?,?,?)",
+        key,
+        session.id,
+        l.mode === "Rental" ? session.payment : "off",
+      );
+    }
     statements.push(
       itemSQL(db, w, { ...l, id: key, state: "ready", created: now }),
     );
@@ -186,6 +237,7 @@ export async function change(db: D1Database, w: string, body: unknown) {
     function next() {
       const first = bookings.filter((b) => b.status === "waiting").pop();
       if (first) {
+        if (session) notify.add(first.borrower);
         run(
           "UPDATE requests SET status='requested' WHERE workspace=? AND id=?",
           w,
@@ -195,11 +247,11 @@ export async function change(db: D1Database, w: string, body: unknown) {
       }
     }
     if (a.action === "save") {
-      if (d.saved.includes(key)) {
-        run("DELETE FROM saved WHERE workspace=? AND item=?", w, key);
+      if ((session?.saved || d.saved).includes(key)) {
+        run("DELETE FROM saved WHERE workspace=? AND item=?", savedKey, key);
         log = "Removed from saved";
       } else {
-        run("INSERT INTO saved VALUES (?,?)", w, key);
+        run("INSERT INTO saved VALUES (?,?)", savedKey, key);
         log = "Saved equipment";
       }
     } else if (a.action === "request" || a.action === "queue") {
@@ -209,7 +261,8 @@ export async function change(db: D1Database, w: string, body: unknown) {
         !(waiting && it.mode === "Donation"),
         "This donation is already reserved.",
       );
-      const borrower = provider ? "Demo neighbour" : "You";
+      const borrower = provider ? "Demo neighbour" : borrowerId;
+      recipient = session?.owner || null;
       ensure(
         !provider || waiting,
         "Use this to simulate a second request on a busy item.",
@@ -228,10 +281,10 @@ export async function change(db: D1Database, w: string, body: unknown) {
         borrower,
         days,
         waiting ? "waiting" : "requested",
-        code(),
+        session ? "" : code(),
         now,
       );
-      log = waiting ? borrower + " joined the waitlist" : "Requested equipment";
+      log = waiting ? "Joined the waitlist" : "Requested equipment";
     } else if (["inspect", "repair", "pause"].includes(a.action)) {
       ensure(!active && it.state !== "donated");
       if (a.action === "pause") {
@@ -252,6 +305,18 @@ export async function change(db: D1Database, w: string, body: unknown) {
     } else {
       const b = bookings.find((x) => x.id === a.booking);
       ensure(b, "Request not found.", 404);
+      if (session) {
+        recipient = provider ? b.borrower : session.owner || null;
+        if (!provider) ensure(b.borrower === session.id, "Access denied.", 403);
+        if (a.action === "handover")
+          ensure(
+            b.pin && session.expires && session.expires > now,
+            "Generate a new pickup code.",
+            400,
+          );
+        run("UPDATE requests SET pin='' WHERE workspace=? AND id=?", w, b.id);
+        run("DELETE FROM pickup WHERE booking=?", b.id);
+      }
       const move = (s: Booking["status"], time: number | null = b.picked) =>
         run(
           "UPDATE requests SET status=?, picked=? WHERE workspace=? AND id=?",
@@ -263,7 +328,7 @@ export async function change(db: D1Database, w: string, body: unknown) {
       switch (a.action) {
         case "cancel":
           ensure(
-            b.borrower === "You" &&
+            b.borrower === borrowerId &&
               ["requested", "approved", "waiting"].includes(b.status),
           );
           move("cancelled");
@@ -305,6 +370,23 @@ export async function change(db: D1Database, w: string, body: unknown) {
       }
     }
   }
+  if (session) {
+    run(
+      "INSERT INTO audit VALUES(?,?,?)",
+      a.revision + 1,
+      session.id,
+      recipient,
+    );
+    if (recipient) notify.add(recipient);
+    if (session.mail)
+      for (const who of notify)
+        run(
+          "INSERT INTO outbox SELECT ?,member,?,0,0 FROM alerts WHERE member=?",
+          crypto.randomUUID(),
+          now,
+          who,
+        );
+  }
   // A conflicting revision aborts the entire D1 transaction, including any queue changes.
   statements.unshift(
     db
@@ -318,5 +400,5 @@ export async function change(db: D1Database, w: string, body: unknown) {
       throw new Problem("Inventory changed. Refresh and try again.", 409);
     throw e;
   }
-  return { data: await read(db, w), message: log };
+  return { data: session ? undefined : await read(db, w), message: log };
 }

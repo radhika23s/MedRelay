@@ -1,20 +1,10 @@
 # MedRelay
 
-A full-stack medical equipment sharing demo for Pune. Borrowers can find nearby equipment, request a free loan or donation, and compare rental estimates. Providers manage individual units from pickup through return and inspection.
-
-![Illustrated wheelchair journey through the hills of Pune](public/hero.webp)
-
-## What happens when two people request the same wheelchair?
-
-Only one reservation can be pending, approved or active for that unit. If two requests arrive together, the database accepts one update and the other client gets a conflict. After refreshing, the second borrower can join the waitlist. Returning the chair sends it to inspection. Once the provider clears it for reuse, the first waiting request moves to review.
-
-Built with React, TypeScript, Vinext, Cloudflare Workers, D1 SQL, Drizzle and Zod.
-
-> **Demo only.** The two views share one workspace. All listings and providers are fictional. Use synthetic data only.
+A full-stack **private simulation** for a Pune equipment bank. Explore sample listings, offer a free loan, donation or daily rental, and take a request from approval to handover and return. The generated product illustrations and organisations are fictional. Use synthetic data only.
 
 ## Run locally
 
-Use Node.js 24 and npm. Clone or download this repository and open a terminal in the directory containing package.json. On Windows, PowerShell or a VS Code terminal works.
+Use Node.js 24 and npm. Extract the ZIP and open a terminal in the directory containing package.json. On Windows, PowerShell or a VS Code terminal works.
 
 ```sh
 npm ci

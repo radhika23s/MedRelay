@@ -22,6 +22,11 @@ export const types = [
 export const modes = ["Free loan", "Rental", "Donation"] as const;
 export type Mode = (typeof modes)[number];
 export type Item = {
+  managed?: boolean;
+  busy?: boolean;
+  point?: string;
+  paused?: boolean;
+  billing?: string;
   id: string;
   title: string;
   kind: number;
@@ -35,6 +40,8 @@ export type Item = {
   created: number;
 };
 export type Booking = {
+  expires?: number;
+  paid?: boolean;
   id: string;
   item: string;
   borrower: string;
@@ -60,6 +67,7 @@ export type EventRow = {
   created: number;
 };
 export type Data = {
+  network?: Network;
   items: Item[];
   requests: Booking[];
   events: EventRow[];
@@ -73,6 +81,7 @@ export const status = (item: Item, bookings: Booking[]) =>
   item.state !== "ready"
     ? item.state
     : (bookings.find((b) => b.item === item.id && occupied(b))?.status ??
+      (item.busy ? "requested" : undefined) ??
       "available");
 export function km(a: string, b: string) {
   const [lat, lng] = areas[a],
@@ -204,3 +213,19 @@ export function seed(): Item[] {
     created: 100 - i,
   }));
 }
+export type Provider = {
+  id: string;
+  email: string;
+  name: string;
+  point: string;
+  status: string;
+};
+export type Network = {
+  admin: boolean;
+  membership?: Provider;
+  applications: Provider[];
+  mail: boolean;
+  subscribed: boolean;
+  payment: string;
+  demand: { count: number; estimate: number | null; error: number | null };
+};
