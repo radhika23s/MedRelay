@@ -1,10 +1,22 @@
 # MedRelay
 
-A full-stack **private simulation** for a Pune equipment bank. Explore sample listings, offer a free loan, donation or daily rental, and take a request from approval to handover and return. The generated product illustrations and organisations are fictional. Use synthetic data only.
+A community equipment bank for Pune. Borrowers request a free loan or donation, join a waitlist and collect the equipment with a one-time code. An approved provider checks returns before lending the same unit again.
+
+![Wheelchair journey through Pune](public/hero.webp)
+
+## Two spaces
+
+| Path | Purpose |
+| --- | --- |
+| `/` | Practice with twelve sample listings in an isolated workspace. One person controls both sides. |
+| `/network` | Invite-only pilot. Separate accounts share approved listings. New networks start empty. |
+| `/api/health` | Signed-in database readiness check. Returns 200 for the expected tables or 503 when unavailable. |
+
+The pilot is designed for a small invited group. Use fictional data for evaluation. Keep diagnoses, patient details, prescriptions and home addresses out of all forms. Item images are illustrations. Google Maps links open a neighbourhood search. Distances are approximate centre-to-centre distances.
 
 ## Run locally
 
-Use Node.js 24 and npm. Extract the ZIP and open a terminal in the directory containing package.json. On Windows, PowerShell or a VS Code terminal works.
+Use Node.js 24 and npm. Run these commands from the directory containing package.json.
 
 ```sh
 npm ci
@@ -13,50 +25,55 @@ npm run db:local
 npm run dev
 ```
 
-Open the local address printed by Vite. Run the database command once for a new local database. Subsequent launches only need `npm run dev`. If a local dev port is occupied, use the address printed by the server. The build creates the Worker configuration used for local migrations. Local development uses a dedicated demo workspace. Bind only to localhost. Hosted production requires authenticated identity from the trusted host and the DB binding.
+Open the address printed by the dev server. The local runner uses a development identity and local D1 storage. Bind only to localhost. Re-run the migration command after schema upgrades. The production Worker requires a trusted hosting gateway. Never expose the development server or accept identity headers from an untrusted client.
 
 ```sh
-npm test
 npm run typecheck
+npm test
+npm audit
 ```
 
-The tests use Node SQLite with a D1 batch adapter and the actual migration SQL. The adapter wraps each batch in a transaction. Hosted D1 performance and large concurrent workloads are outside this test.
+The tests use the migration SQL with a transactional SQLite adapter. They exercise synthetic identities, booking conflicts, code expiry, permissions, checkout validation and email retry. External calls use test doubles. CI installs from the lockfile, type-checks, tests, builds, checks repeat migration runs and audits dependencies.
 
-## Demo in two minutes
+## Walkthrough
 
-1. Find Lightweight wheelchair, request seven days and open **My requests**.
-2. Review as provider. Simulate a neighbour joining the queue. Approve the first request.
-3. Open **My requests**, view the pickup QR and note the demo code. Switch to **Provider** and enter it under **Confirm pickup**.
-4. Record a return. Choose inspection or flag a repair. Check both inspection items to release it. The waiting request advances to pending approval.
-5. Try a donation. Handover ends it permanently. A rental displays an estimate based on requested days, with no payment collection.
+1. Try practice mode. Request a wheelchair, open Provider to approve it and simulate a neighbour waiting. Show the code in My requests. Confirm pickup, record a return and inspect the chair. The next request moves to review.
+2. In the network, the operator can open a MedRelay community desk under Admin review. Use a public collection point and opening hours.
+3. An invited organisation signs in with a different account, opens Account & NGO access and submits its name and public pickup point. An administrator independently checks its identity and location before accepting it. Suspension pauses listings and handovers.
+4. The provider lists one physical unit at a time. A different member requests it. The provider approves it. The borrower generates a ten-minute code at pickup. The provider receives a short booking reference and checks the code in person. Five pickup attempts per booking are allowed in a ten-minute window.
+5. Free loans return for inspection. Donations leave the catalogue permanently. Each listing can have one pending, approved or active reservation. Others can queue for a loan.
 
-## Where the logic lives
+## Architecture and safeguards
 
-| Area | File | Responsibilities |
-| --- | --- | --- |
-| Browser | app/page.tsx and app/globals.css | React views, accessible dialogs, mobile layout, filters, QR display |
-| Catalog | lib/model.ts | Types, example items, approximate neighbourhood distances |
-| API | app/api/relay/route.ts | Identity, JSON limits, same-origin request checks and error handling |
-| Business rules | lib/service.ts | Input validation, booking transitions, waitlist, activity and transaction control |
-| SQL | db/schema.ts and drizzle/ | D1 schema, migrations and partial unique indexes |
-| Tests | tests/relay.test.mjs | Lifecycle, concurrent attempts, isolation and negative tests |
+- React and TypeScript share the interface in app/workspace.tsx. Vinext builds the Cloudflare Worker. Hosted ChatGPT sign-in handles registration, recovery and sign-out.
+- The API checks identity, request origin, JSON content type, request size and validation. The shared service authorises actions using server-side membership and unit ownership. The actor field never grants rights.
+- D1 constraints prevent duplicate reservations. A unique workspace revision guards every booking batch. A competing write rolls back the batch. Refresh after a conflict. The network uses a single revision, so unrelated writes can also conflict.
+- The network restricts request details to the borrower and owning provider. Pickup codes are stored in D1 until consumed, invalidated or cleaned up after expiry. Only the borrower sees a valid code. Restrict database operator access.
+- Per-provider demand uses 12 weekly buckets with at least 24 requests. A rolling comparison selects linear trend or trailing average using four historical weeks. The displayed error measures those weeks. This is a planning estimate without prospective validation.
 
-## Data and API
+## Operations
 
-GET /api/relay loads the signed-in workspace, with 12 example items on first use. POST /api/relay accepts JSON with X-MedRelay set to 1. Include the current revision, actor view, action and the relevant item or booking ID. A stale revision returns 409. Refresh before deciding to resubmit.
+Keep settings in the hosting secret manager. Never commit credentials. The hosting gateway must enforce invitation access and replace client-supplied identity headers. The public source package contains no project identifier, sessions or live database.
 
-- Equipment records each physical unit, its provider, mode, rate and readiness.
-- Requests refer to one unit. The partial unique index permits one pending, approved or active reservation per unit within a workspace. Another index prevents one borrower holding multiple live queue positions for the same unit.
-- Saved records link bookmarks to the workspace.
-- Events have a composite key on workspace and revision. Every successful write inserts its event in the same D1 batch. If two writers both read revision 5, only one can insert revision 6. The losing batch rolls back. The UI displays the last 60 events.
+| Setting | Behaviour |
+| --- | --- |
+| MEDRELAY_ORIGIN | Exact trusted HTTPS site origin without a trailing slash. Required for production API access. |
+| MEDRELAY_ADMIN_EMAIL | Private owner email matched against authenticated identity. No match means no admin rights. |
+| RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET | Optional merchant credentials. Without keys, shared rental creation is off. Start with test keys. |
+| ENABLE_LIVE_PAYMENTS | Live keys also require this flag set to true. Keep disabled during pilot testing. |
+| RESEND_API_KEY and MAIL_FROM | Optional verified sender. Email is opt-in. In-app activity is available independently. |
 
-## Boundaries for a real pilot
+Checkout uses one merchant account. The server calculates INR in paise from the original rate and duration after handover. It retrieves or creates a Payment Link by booking reference and checks its paid amount on explicit refresh. A browser redirect cannot mark a payment complete. Test and live listings stay separate. Returns remain possible even during payment outages. The operator must reconcile unpaid invoices. There are no automatic provider payouts, refunds or settlement webhooks.
 
-One signed-in owner controls both sides of a simulation. Borrower and provider are demo views, not independently authenticated people. The server scopes each query to its authenticated workspace. The client-supplied view only selects the simulated action context. Access requires the hosting gateway. Never trust the identity headers on a directly exposed server.
+Email notifications are generic. The database outbox retries on subsequent network writes, up to five attempts within 24 hours. Unsubscribing clears queued messages. Without traffic, delivery can be delayed. Monitor queue depth before relying on email.
 
-Pickup codes simulate handover, are stored in demo records, and are displayed during approval. Successful updates are capped at 50 per minute per workspace. Before onboarding real users, add independent verified provider memberships, server-enforced permissions, rate limits for failed attempts, expiring pickup credentials and a retention policy. Arrange operational checks with participating providers. Do not enter patient details. No live NGOs, real-time maps, external alerts, payments, medical validation or demand prediction are connected.
+## Release checklist
 
-## Assets
+- Verify two independent hosted sign-ins and one approved organisation using synthetic data. Try a suspended provider, a stale request and a repeated pickup. Check that the old demo remains isolated.
+- Before taking money, verify the merchant, pricing and refund process. Exercise test checkout, failure and reconciliation on the actual provider account. Confirm the sender domain and test opt-in delivery.
+- Establish a retention and deletion schedule, backup and restore drill, operator escalation, privacy review and equipment inspection procedures. Test load with realistic inventory sizes. Listings and account histories currently load as a whole.
+- Keep access restricted until those checks pass. For an incident, suspend the affected provider or restrict access at the gateway, disable optional integrations, reconcile pending transactions and restore the last compatible Worker. Preserve migration history and verify readiness before reopening.
 
-The illustrations were generated for this project. DM Sans and Fraunces are supplied under their included OFL licenses. The bundled QR encoder comes from qrcode-terminal 0.12.0 and Kazuhiko Arase's QRCode implementation. See vendor/QR-LICENSE and vendor/QR-MIT.txt.
+## Attribution
 
+Generated illustrations, bundled DM Sans and Fraunces with their OFL licences, and the QR encoder from qrcode-terminal and Kazuhiko Arase with acknowledgements under vendor.

@@ -1,33 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
 import { read, change } from "../lib/service.ts";
 
-// SQLite test double for the two D1 methods used by the service.
+import { database } from "./database.mjs";
 function setup() {
-  const sql = new DatabaseSync(":memory:");
-  sql.exec(readFileSync("drizzle/0000_slim_spacker_dave.sql", "utf8"));
-  const db = {
-    prepare(q) {
-      return {
-        bind(...args) {
-          return () => ({ results: sql.prepare(q).all(...args) });
-        },
-      };
-    },
-    async batch(batch) {
-      sql.exec("BEGIN IMMEDIATE");
-      try {
-        const result = batch.map((fn) => fn());
-        sql.exec("COMMIT");
-        return result;
-      } catch (error) {
-        sql.exec("ROLLBACK");
-        throw error;
-      }
-    },
-  };
+  const { db, sql } = database();
   const get = (w = "a") => read(db, w);
   const act = async (action, extra = {}, user = "a") => {
     const actor = ["request", "cancel", "save"].includes(action)

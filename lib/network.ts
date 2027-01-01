@@ -95,7 +95,7 @@ export async function networkRead(
     requests,
     events: rows<EventRow>(e),
     saved: rows<{ item: string }>(s).map((t) => t.item),
-    revision: Number(rows<{rev:number}>(v)[0].rev) || 0,
+    revision: Number(rows<{ rev: number }>(v)[0].rev) || 0,
     network: {
       admin: root,
       membership: rows<Provider>(m)[0],
@@ -124,7 +124,7 @@ async function limit(db: D1Database, key: string, max: number, period: number) {
     ),
   ]);
   ensure(
-    Number(rows<{hits:number}>(r)[0].hits) <= max,
+    Number(rows<{ hits: number }>(r)[0].hits) <= max,
     "Too many attempts. Wait before retrying.",
     429,
   );

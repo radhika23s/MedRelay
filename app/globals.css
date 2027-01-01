@@ -1235,3 +1235,10 @@ footer a {
     font-size: 26px;
   }
 }
+.workspaceBar,.workspaceBar>div{display:flex; align-items:center; gap:18px; flex-wrap:wrap}
+.workspaceBar{justify-content:space-between; padding:14px 0 0; font-size:14px;color:var(--teal)}
+.workspaceBar a,.account a,.panel a.text{color:var(--teal);font-weight:700;text-underline-offset:4px}
+.demand{background:var(--mint);padding:18px;border-radius:16px;overflow-wrap:anywhere}
+.demand .inline{gap:12px;flex-wrap:wrap;margin-top:10px}
+.account p,.panel p{overflow-wrap:anywhere}
+@media(max-width:650px){.workspaceBar,.workspaceBar>div{gap:10px;justify-content:space-between}.workspaceBar>div{flex:1 0 auto}}

@@ -99,7 +99,7 @@ export async function drain(db: D1Database, c: Config, send = fetch) {
       .bind(now - 60000, now - 86400000),
   ]);
   await Promise.all(
-    (r.results as {id:string;email:string}[]).map(async (row) => {
+    (r.results as { id: string; email: string }[]).map(async (row) => {
       const id = String(row.id);
       await db.batch([
         db

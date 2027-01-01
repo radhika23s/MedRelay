@@ -1,0 +1,303 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { database } from "./database.mjs";
+import { networkRead, networkChange } from "../lib/network.ts";
+import { drain, forecast, paymentMode } from "../lib/integrations.ts";
+import { parseMutation } from "../lib/request.ts";
+import { read } from "../lib/service.ts";
+const user = (userId) => ({ userId, email: userId + "@example.invalid" });
+const admin = user("operator"),
+  ngo = user("ngo"),
+  alice = user("alice"),
+  bob = user("bob");
+const form = { name: "Community Bank", point: "Pune centre, 10 am to 4 pm" };
+const listing = {
+  title: "Folding chair",
+  kind: 0,
+  area: "Nigdi",
+  provider: form.name,
+  mode: "Free loan",
+  rate: 0,
+  notes: "Inspect before pickup",
+  condition: "Good",
+};
+function setup(config = {}) {
+  const { db, sql } = database(),
+    c = { MEDRELAY_ADMIN_EMAIL: admin.email, ...config };
+  const get = (u) => networkRead(db, u, c);
+  const act = async (u, action, extra = {}, send) =>
+    networkChange(
+      db,
+      u,
+      c,
+      {
+        actor: ["request", "cancel", "save"].includes(action)
+          ? "Borrower"
+          : "Provider",
+        revision: (await get(u)).revision,
+        action,
+        ...extra,
+      },
+      send,
+    );
+  async function enroll(who = ngo, name = form.name) {
+    const target = (await act(who, "apply", { ...form, name })).data.network
+      .membership.id;
+    await act(admin, "accept", { target });
+    return target;
+  }
+  async function unit(mode = "Free loan") {
+    const target = await enroll();
+    const item = (
+      await act(ngo, "add", {
+        listing: { ...listing, mode, rate: mode === "Rental" ? 20 : 0 },
+      })
+    ).data.items[0].id;
+    return { item, target };
+  }
+  async function reserve(mode) {
+    const { item, target } = await unit(mode);
+    const booking = (await act(alice, "request", { item, days: 5 })).data
+      .requests[0].id;
+    const b = { item, booking };
+    await act(ngo, "approve", b);
+    const pin = (await act(alice, "issue", b)).data.requests[0].pin;
+    return { b, pin, target };
+  }
+  return { act, get, enroll, unit, reserve, db, sql, c };
+}
+test("sign-in, provider review, membership privacy and demo isolation", async () => {
+  const { act, get, db } = setup();
+  await assert.rejects(get(null), { code: 401 });
+  await read(db, "alice");
+  assert.equal((await get(alice)).items.length, 0);
+  const target = (await act(ngo, "apply", form)).data.network.membership.id;
+  await assert.rejects(act(ngo, "accept", { target }), { code: 403 });
+  await assert.rejects(act(ngo, "add", { listing }), { code: 403 });
+  assert.equal((await get(bob)).network.applications.length, 0);
+  assert.equal((await get(admin)).network.applications[0].email, ngo.email);
+  await act(admin, "reject", { target });
+  await act(ngo, "apply", form);
+  await act(admin, "accept", { target });
+  await assert.rejects(
+    act(ngo, "add", { listing: { ...listing, provider: "Another" } }),
+    { code: 403 },
+  );
+});
+test("operator desk is reserved for admin and cannot self-book", async () => {
+  const { act } = setup();
+  await assert.rejects(act(ngo, "desk", form), { code: 403 });
+  const provider = (await act(admin, "desk", { point: form.point })).data
+    .network.membership.name;
+  const item = (await act(admin, "add", { listing: { ...listing, provider } }))
+    .data.items[0].id;
+  await assert.rejects(act(admin, "request", { item, days: 3 }), { code: 403 });
+  await assert.rejects(act(admin, "queue", { item }), { code: 403 });
+});
+test("only the listing provider can approve, suspension blocks operations", async () => {
+  const { act, get, unit, enroll } = setup();
+  const { item, target } = await unit();
+  await enroll(bob, "Other charity");
+  const booking = (await act(alice, "request", { item, days: 7 })).data
+    .requests[0].id;
+  for (const who of [alice, bob, admin])
+    await assert.rejects(act(who, "approve", { item, booking }), { code: 403 });
+  await assert.rejects(act(bob, "cancel", { item, booking }), { code: 403 });
+  await act(alice, "save", { item });
+  assert.deepEqual((await get(bob)).saved, []);
+  assert.equal((await get(bob)).requests.length, 0);
+  assert.equal((await get(bob)).items[0].busy, true);
+  await act(admin, "suspend", { target });
+  await assert.rejects(act(ngo, "approve", { item, booking }), { code: 404 });
+  assert.equal((await get(bob)).items.length, 0);
+  await act(alice, "cancel", { item, booking });
+});
+test("borrower-only code, expiry, rotation, failed attempts and lockout", async () => {
+  const { act, get, reserve, sql } = setup();
+  const { b, pin } = await reserve();
+  assert.match(pin, /^\d{6}$/);
+  assert.equal((await get(ngo)).requests[0].pin, "");
+  assert.equal((await get(admin)).requests.length, 0);
+  await assert.rejects(act(ngo, "issue", b), { code: 403 });
+  sql.exec("UPDATE pickup SET expires=1");
+  assert.equal((await get(alice)).requests[0].pin, "");
+  await assert.rejects(act(ngo, "handover", { ...b, checked: true, pin }), {
+    code: 400,
+  });
+  const fresh = (await act(alice, "issue", b)).data.requests[0].pin;
+  for (let n = 0; n < 4; n++)
+    await assert.rejects(
+      act(ngo, "handover", { ...b, checked: true, pin: "000000" }),
+      { code: 400 },
+    );
+  await assert.rejects(
+    act(ngo, "handover", { ...b, checked: true, pin: fresh }),
+    { code: 429 },
+  );
+  assert.equal((await get(alice)).requests[0].status, "approved");
+});
+test("one-time handover, inspection and FIFO promotion", async () => {
+  const { act, get, reserve } = setup();
+  const { b, pin } = await reserve();
+  await act(bob, "request", { item: b.item, days: 3 });
+  await act(ngo, "handover", { ...b, checked: true, pin });
+  await assert.rejects(act(ngo, "handover", { ...b, checked: true, pin }));
+  await act(ngo, "return", b);
+  await assert.rejects(act(ngo, "inspect", { item: b.item, checked: true }), {
+    code: 400,
+  });
+  assert.equal((await get(bob)).requests[0].status, "waiting");
+  await act(ngo, "inspect", { item: b.item, checked: true, cleaned: true });
+  assert.equal((await get(bob)).requests[0].status, "requested");
+  assert.equal((await get(alice)).requests[0].pin, "");
+});
+test("two simultaneous users cannot reserve a donation twice", async () => {
+  const { act, get, unit, db, c } = setup();
+  const { item } = await unit("Donation");
+  const revision = (await get(alice)).revision;
+  const attempts = await Promise.allSettled(
+    [alice, bob].map((u) =>
+      networkChange(db, u, c, {
+        action: "request",
+        actor: "Borrower",
+        revision,
+        item,
+        days: 1,
+      }),
+    ),
+  );
+  assert.equal(attempts.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal((await get(ngo)).requests.length, 1);
+  await assert.rejects(act(bob, "request", { item, days: 3 }), { code: 409 });
+});
+test("disabled services and guarded live keys", async () => {
+  const { act, enroll } = setup();
+  await enroll();
+  assert.equal(
+    paymentMode({
+      RAZORPAY_KEY_ID: "rzp_live_example",
+      RAZORPAY_KEY_SECRET: "mock",
+    }),
+    "off",
+  );
+  await assert.rejects(
+    act(ngo, "add", { listing: { ...listing, mode: "Rental", rate: 20 } }),
+    { code: 503 },
+  );
+  await assert.rejects(act(alice, "subscribe"), { code: 503 });
+});
+test("server verifies amount, booking, ownership and duplicate checkout with mocked Razorpay", async () => {
+  const { act, reserve } = setup({
+    RAZORPAY_KEY_ID: "rzp_test_example",
+    RAZORPAY_KEY_SECRET: "mock",
+  });
+  const { b, pin } = await reserve("Rental");
+  await act(ngo, "handover", { ...b, pin, checked: true });
+  const link = {
+    id: "plink_ab12",
+    amount: 10000,
+    currency: "INR",
+    reference_id: b.booking.replaceAll("-", ""),
+    short_url: "https://rzp.io/i/example",
+    status: "created",
+    amount_paid: 0,
+  };
+  const create = async (url, opts) => {
+    if (opts.method === "GET") return Response.json({ payment_links: [] });
+    assert.equal(JSON.parse(opts.body).amount, 10000);
+    return Response.json(link);
+  };
+  await assert.rejects(act(bob, "checkout", b, create), { code: 403 });
+  assert.equal(
+    (await act(alice, "checkout", b, create)).paymentUrl,
+    link.short_url,
+  );
+  const fetchLink = async () => Response.json({ payment_links: [link] });
+  link.status = "paid";
+  link.amount_paid = 1;
+  await assert.rejects(act(alice, "checkout", b, fetchLink), { code: 409 });
+  link.amount_paid = 10000;
+  assert.equal(
+    (await act(alice, "checkout", b, fetchLink)).data.requests[0].paid,
+    true,
+  );
+  await assert.rejects(act(alice, "checkout", b, fetchLink), { code: 409 });
+});
+test("opt-in email, retry and idempotency with mock provider", async () => {
+  const { act, db, sql, unit, c } = setup({
+    RESEND_API_KEY: "mock",
+    MAIL_FROM: "test@example.invalid",
+  });
+  const { item } = await unit();
+  await act(ngo, "subscribe");
+  await act(alice, "request", { item, days: 4 });
+  let key;
+  await drain(db, c, async (_, opts) => {
+    key = opts.headers["Idempotency-Key"];
+    return new Response(null, { status: 503 });
+  });
+  assert.ok(key);
+  sql.exec("UPDATE outbox SET tried=0");
+  await drain(db, c, async (_, opts) => {
+    assert.equal(opts.headers["Idempotency-Key"], key);
+    assert.deepEqual(JSON.parse(opts.body).to, [ngo.email]);
+    assert.ok(!opts.body.includes(alice.email));
+    return Response.json({});
+  });
+  assert.equal(sql.prepare("SELECT count(*) n FROM outbox").get().n, 0);
+  await act(ngo, "unsubscribe");
+});
+test("demand waits for 12 weeks of data and reports rolling error", () => {
+  const w = 604800000,
+    now = Date.now(),
+    times = Array.from({ length: 24 }, (_, i) => now - Math.floor(i / 2) * w);
+  assert.equal(forecast([], now, 0).estimate, null);
+  assert.equal(forecast(times, now, now - w).estimate, null);
+  assert.deepEqual(forecast(times, now, now - 12 * w), {
+    count: 2,
+    estimate: 2,
+    error: 0,
+  });
+});
+test("test rental never becomes a live charge after switching keys", async () => {
+  const { act, reserve, c } = setup({
+    RAZORPAY_KEY_ID: "rzp_test_example",
+    RAZORPAY_KEY_SECRET: "mock",
+  });
+  const { b, pin } = await reserve("Rental");
+  await act(ngo, "handover", { ...b, pin, checked: true });
+  c.RAZORPAY_KEY_ID = "rzp_live_example";
+  c.ENABLE_LIVE_PAYMENTS = "true";
+  await assert.rejects(
+    act(alice, "checkout", b, () => assert.fail("Unexpected gateway call")),
+    { code: 409 },
+  );
+  await act(ngo, "return", b);
+});
+test("request envelope enforces origin, metadata, JSON and byte limits", async () => {
+  const origin = "https://example.invalid";
+  const parse = (body, headers = {}) =>
+    parseMutation(
+      new Request(origin + "/api/relay", {
+        method: "POST",
+        body,
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "X-MedRelay": "1",
+          ...headers,
+        },
+      }),
+      origin,
+    );
+  assert.deepEqual(await parse("{}"), {});
+  for (const override of [
+    { Origin: "https://other.invalid" },
+    { "X-MedRelay": "0" },
+    { "Sec-Fetch-Site": "cross-site" },
+    { "Content-Type": "text/plain" },
+  ])
+    await assert.rejects(parse("{}", override), { code: 403 });
+  await assert.rejects(parse("x"), { code: 400 });
+  await assert.rejects(parse(JSON.stringify("₹".repeat(1700))), { code: 413 });
+});

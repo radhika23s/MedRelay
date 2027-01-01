@@ -237,7 +237,10 @@ export async function change(
     function next() {
       const first = bookings.filter((b) => b.status === "waiting").pop();
       if (first) {
-        if (session) notify.add(first.borrower);
+        if (session) {
+          notify.add(first.borrower);
+          if (!recipient) recipient = first.borrower;
+        }
         run(
           "UPDATE requests SET status='requested' WHERE workspace=? AND id=?",
           w,
@@ -371,6 +374,12 @@ export async function change(
     }
   }
   if (session) {
+    run(
+      "UPDATE requests SET pin='' WHERE workspace=? AND pin!='' AND id IN (SELECT booking FROM pickup WHERE expires<=?)",
+      w,
+      now,
+    );
+    run("DELETE FROM pickup WHERE expires<=?", now);
     run(
       "INSERT INTO audit VALUES(?,?,?)",
       a.revision + 1,
