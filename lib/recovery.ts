@@ -34,7 +34,14 @@ export type Snapshot = {
   records: Record<Table, Row[]>;
 };
 
-export async function capture(db: D1Database): Promise<Snapshot> {
+// Scope is selected only inside trusted server code, never from a request.
+type Scope = "network" | "drill";
+const physical = (scope: Scope, name: string) =>
+  scope === "drill" ? "drill_" + name : name;
+export async function capture(
+  db: D1Database,
+  scope: Scope = "network",
+): Promise<Snapshot> {
   const result = await db.batch(
     tables.map((t) =>
       db
@@ -44,7 +51,7 @@ export async function capture(db: D1Database): Promise<Snapshot> {
               .map((k) => (k === "pin" ? "'' AS pin" : k))
               .join(",") +
             " FROM " +
-            t +
+            physical(scope, t) +
             filter(t) +
             " ORDER BY rowid",
         )
@@ -111,12 +118,18 @@ export function validate(copy: Snapshot) {
 }
 // Recovery is possible only in a blank shared database. A failed guard or
 // constraint aborts every insert in the same transaction.
-export async function restoreEmpty(db: D1Database, copy: Snapshot) {
+export async function restoreEmpty(
+  db: D1Database,
+  copy: Snapshot,
+  scope: Scope = "network",
+) {
   validate(copy);
   const occupied = [
-    ...tables.map((t) => "EXISTS(SELECT 1 FROM " + t + filter(t) + ")"),
+    ...tables.map(
+      (t) => "EXISTS(SELECT 1 FROM " + physical(scope, t) + filter(t) + ")",
+    ),
     ...["pickup", "alerts", "outbox"].map(
-      (t) => "EXISTS(SELECT 1 FROM " + t + ")",
+      (t) => "EXISTS(SELECT 1 FROM " + physical(scope, t) + ")",
     ),
   ];
   const batch = [
@@ -145,7 +158,7 @@ export async function restoreEmpty(db: D1Database, copy: Snapshot) {
         db
           .prepare(
             "INSERT INTO " +
-              t +
+              physical(scope, t) +
               " (" +
               fields.join(",") +
               ") SELECT " +
@@ -160,10 +173,18 @@ export async function restoreEmpty(db: D1Database, copy: Snapshot) {
 }
 
 const prefix = "network/v1/";
-export async function checkpoint(db: D1Database, bucket: R2Bucket) {
-  const copy = await capture(db);
+const fixtureKey = "drill/v1/fixture.json";
+export async function checkpoint(
+  db: D1Database,
+  bucket: R2Bucket,
+  scope: Scope = "network",
+) {
+  const copy = await capture(db, scope);
   validate(copy);
-  const key = prefix + (Math.floor(copy.created / 86400000) % 7) + ".json";
+  const key =
+    scope === "drill"
+      ? fixtureKey
+      : prefix + (Math.floor(copy.created / 86400000) % 7) + ".json";
   const payload = JSON.stringify(copy);
   ensure(
     new TextEncoder().encode(payload).length < 12000000,
@@ -182,7 +203,7 @@ export async function checkpoint(db: D1Database, bucket: R2Bucket) {
         created: String(copy.created),
       },
     });
-    if (saved) return;
+    if (saved) return key;
   }
   throw Error("Snapshot conflict");
 }
@@ -205,8 +226,18 @@ export async function catalogue(bucket: R2Bucket) {
     )
     .sort((a, b) => b.created - a.created);
 }
-export async function verifiedCopy(bucket: R2Bucket, key: string) {
-  ensure(/^network\/v1\/[0-6]\.json$/.test(key), "Unknown backup.", 400);
+export async function verifiedCopy(
+  bucket: R2Bucket,
+  key: string,
+  scope: Scope = "network",
+) {
+  ensure(
+    scope === "drill"
+      ? key === fixtureKey
+      : /^network\/v1\/[0-6]\.json$/.test(key),
+    "Unknown backup.",
+    400,
+  );
   const object = await bucket.get(key);
   ensure(object, "Backup missing.", 404);
   const copy = await object.json<Snapshot>();

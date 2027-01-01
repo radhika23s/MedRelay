@@ -210,6 +210,7 @@ function AddForm({
         const f = new FormData(e.currentTarget);
         onAdd({
           ...Object.fromEntries(f),
+          simulation: f.has("simulation"),
           area,
           mode,
           kind: types.indexOf(kind),
@@ -277,6 +278,13 @@ function AddForm({
             Rate per day (₹)
             <input name="rate" required type="number" min="1" max="5000" />
           </label>
+          {network?.payment === "manual" && (
+            <label className="tick">
+              <input type="checkbox" name="simulation" />
+              Test rental · Simulate payments between two accounts. No money
+              changes hands. This choice is permanent.
+            </label>
+          )}
           {(!network || network.payment === "manual") && (
             <label>
               Refundable deposit (₹)
@@ -955,7 +963,10 @@ export default function Workspace({
                       </span>
                     </div>
                     <div className="caption">
-                      <h3>{i.title}</h3>
+                      <h3>
+                        {i.billing === "simulation" ? "Test · " : ""}
+                        {i.title}
+                      </h3>
                       <div className="inline meta">
                         <MapPin />
                         {i.area} ·{" "}
@@ -1036,7 +1047,10 @@ export default function Workspace({
                   <Photo item={i} />
                   <div className="rowInfo">
                     <div className="inline">
-                      <h3>{i.title}</h3>
+                      <h3>
+                        {i.billing === "simulation" ? "Test · " : ""}
+                        {i.title}
+                      </h3>
                       {tag(b.status)}
                     </div>
                     <p>
@@ -1198,6 +1212,7 @@ export default function Workspace({
                           className="outline"
                           onClick={() => seePayment(b)}
                         >
+                          {i.billing === "simulation" ? "Test · " : ""}
                           {i.title} · {b.borrower} · {date(b.created)} ·{" "}
                           {money(due(i, b.days))} · {paymentStatus(b)}
                           {held ? " · Deposit held" : ""}
@@ -1219,7 +1234,10 @@ export default function Workspace({
                     <Photo item={i} />
                     <div className="rowInfo">
                       <div className="inline">
-                        <h3>{i.title}</h3>
+                        <h3>
+                          {i.billing === "simulation" ? "Test · " : ""}
+                          {i.title}
+                        </h3>
                         {tag(s)}
                       </div>
                       <p>
@@ -1323,7 +1341,7 @@ export default function Workspace({
               booking={receipt}
               item={selected}
               provider={provider}
-              demo={!shared}
+              demo={!shared || selected.billing === "simulation"}
               disabled={disabled}
               onAction={(action, fields) =>
                 act(action, {
@@ -1729,6 +1747,11 @@ export default function Workspace({
               >
                 View {selected.area} on Google Maps
               </a>
+              {selected.billing === "simulation" && (
+                <strong className="demand">
+                  Test rental · No real pickup or payment
+                </strong>
+              )}
               {selected.point && <p>Pickup · {selected.point}</p>}
               {selected.managed ? (
                 <button className="outline" onClick={() => go("Provider")}>
@@ -1796,9 +1819,11 @@ export default function Workspace({
                         : "Your loan starts at pickup after provider approval."}{" "}
                     {shared
                       ? selected.mode === "Rental"
-                        ? manual(selected)
-                          ? "Pay cash at pickup or use the provider’s UPI QR if offered. Cancel before pickup for no charge."
-                          : "Checkout is available after handover."
+                        ? selected.billing === "simulation"
+                          ? "Test rental only. Do not send money."
+                          : manual(selected)
+                            ? "Pay cash at pickup or use the provider’s UPI QR if offered. Cancel before pickup for no charge."
+                            : "Checkout is available after handover."
                         : ""
                       : "Demo only. No payment is collected."}
                   </small>
@@ -1839,7 +1864,7 @@ export default function Workspace({
                 <>
                   <RentalTotal item={selected} days={myRequest.days} />
                   <small>
-                    {shared
+                    {shared && selected.billing !== "simulation"
                       ? "Pay the provider in person. Verify the payee and amount. The pickup code is separate from any UPI PIN."
                       : "Practice only. No money changes hands."}
                   </small>
@@ -1926,24 +1951,31 @@ export default function Workspace({
                       </div>
                     </details>
                   )}
-                  <label>
-                    Payment received by
-                    <span className="select">
-                      <select name="method" required defaultValue="cash">
-                        <option value="cash">Cash on pickup</option>
-                        {qr && <option value="upi">UPI</option>}
-                      </select>
-                      <ChevronDown />
-                    </span>
-                  </label>
+                  {selected.billing === "simulation" ? (
+                    <>
+                      <strong>Simulation only · No payment needed</strong>
+                      <input name="method" type="hidden" value="simulation" />
+                    </>
+                  ) : (
+                    <label>
+                      Payment received by
+                      <span className="select">
+                        <select name="method" required defaultValue="cash">
+                          <option value="cash">Cash on pickup</option>
+                          {qr && <option value="upi">UPI</option>}
+                        </select>
+                        <ChevronDown />
+                      </span>
+                    </label>
+                  )}
                   <label className="tick">
                     <input type="checkbox" required name="received" />
-                    {shared
+                    {shared && selected.billing !== "simulation"
                       ? "I counted the cash or verified the credit in my account for "
                       : "Simulate receiving "}
                     {money(due(selected, active.days))}.
                   </label>
-                  {shared && (
+                  {shared && selected.billing !== "simulation" && (
                     <small>
                       A screenshot alone cannot confirm a payment. Never enter a
                       UPI PIN here.

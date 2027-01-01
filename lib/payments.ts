@@ -1,6 +1,11 @@
 import type { Item, Booking, Provider } from "./model.ts";
 export function manual(item: Item) {
-  return item.mode === "Rental" && (!item.billing || item.billing === "manual");
+  return (
+    item.mode === "Rental" &&
+    (!item.billing ||
+      item.billing === "manual" ||
+      item.billing === "simulation")
+  );
 }
 export function due(item: Item, days: number) {
   return item.rate * days + (item.deposit || 0);
@@ -18,6 +23,7 @@ export function paymentStatus(b: Booking) {
 // Display only on the provider's device at pickup. No callback can mark a booking paid.
 export function paymentQR(provider: Provider, item: Item, b: Booking) {
   if (
+    item.billing === "simulation" ||
     !provider.vpa ||
     !provider.payee ||
     provider.status !== "approved" ||

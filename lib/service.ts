@@ -40,7 +40,7 @@ const schema = z
     item: id.optional(),
     booking: id.optional(),
     checked: z.literal(true).optional(),
-    method: z.enum(["cash", "upi"]).optional(),
+    method: z.enum(["cash", "upi", "simulation"]).optional(),
     received: z.literal(true).optional(),
     sent: z.literal(true).optional(),
     cleaned: z.literal(true).optional(),
@@ -61,6 +61,7 @@ const schema = z
         provider: z.string().trim().min(2).max(50),
         mode: z.enum(modes),
         deposit: z.number().int().min(0).max(50000).default(0),
+        simulation: z.boolean().optional(),
         rate: z.number().int().min(0).max(5000),
         notes: z.string().trim().min(5).max(350),
         condition: z.enum(["Good", "Excellent", "New"]),
@@ -247,6 +248,11 @@ export async function change(
       "Check your rate and listing details.",
       400,
     );
+    ensure(
+      !l.simulation || (session?.payment === "manual" && l.mode === "Rental"),
+      "Select a network rental for simulation.",
+      400,
+    );
     key = crypto.randomUUID();
     if (session) {
       ensure(
@@ -258,7 +264,11 @@ export async function change(
         "INSERT INTO custody VALUES(?,?,?)",
         key,
         session.id,
-        l.mode === "Rental" ? session.payment : "off",
+        l.simulation
+          ? "simulation"
+          : l.mode === "Rental"
+            ? session.payment
+            : "off",
       );
     }
     const listing: Item = { ...l, id: key, state: "ready", created: now };
@@ -397,8 +407,10 @@ export async function change(
           b.id,
         );
       };
+      const simulated = session?.payment === "simulation";
       const manual =
-        it.mode === "Rental" && (!session || session.payment === "manual");
+        it.mode === "Rental" &&
+        (!session || simulated || session.payment === "manual");
       const entry = (action: string) =>
         b.ledger?.find((e) => e.action === action);
       const record = (
@@ -441,6 +453,11 @@ export async function change(
             log = "Rental refund requested";
           } else {
             ensure(a.sent && a.method, "Confirm the transfer first.", 400);
+            ensure(
+              (a.method === "simulation") === simulated,
+              "Payment method does not match the listing.",
+              400,
+            );
             const deposit = a.action === "depositSent";
             ensure(
               deposit ? !!it.deposit : !!entry("refundRequest"),
@@ -484,7 +501,9 @@ export async function change(
               400,
             );
             ensure(
-              a.method === "cash" || session?.upi,
+              simulated
+                ? a.method === "simulation"
+                : a.method === "cash" || (a.method === "upi" && session?.upi),
               "UPI unavailable for this provider.",
               400,
             );
@@ -510,6 +529,7 @@ export async function change(
         default:
           throw new Problem("Invalid transition");
       }
+      if (simulated) log = "Simulation · " + log;
     }
   }
   if (session) {

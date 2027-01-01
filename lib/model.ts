@@ -43,7 +43,7 @@ export type Item = {
 export type PaymentEntry = {
   action: "collected" | "refundRequest" | "refundSent" | "depositSent";
   amount: number;
-  method: "cash" | "upi";
+  method: "cash" | "upi" | "simulation";
   created: number;
 };
 export type Booking = {
