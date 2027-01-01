@@ -15,6 +15,13 @@
       "when": 1798796526578,
       "tag": "0001_hard_cyclops",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798799420981,
+      "tag": "0002_pickup_payments",
+      "breakpoints": true
     }
   ]
 }

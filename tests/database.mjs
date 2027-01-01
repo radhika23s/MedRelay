@@ -5,6 +5,7 @@ export function database() {
   const sql = new DatabaseSync(":memory:");
   sql.exec(readFileSync("drizzle/0000_slim_spacker_dave.sql", "utf8"));
   sql.exec(readFileSync("drizzle/0001_hard_cyclops.sql", "utf8"));
+  sql.exec(readFileSync("drizzle/0002_pickup_payments.sql", "utf8"));
   const db = {
     prepare(q) {
       return {

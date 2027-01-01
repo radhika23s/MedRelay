@@ -120,3 +120,32 @@ export const outbox = sqliteTable("outbox", {
   tried: integer().notNull(),
   attempts: integer().notNull(),
 });
+
+export const rentalSettings = sqliteTable(
+  "rental_settings",
+  {
+    workspace: text().notNull(),
+    item: text().notNull(),
+    deposit: integer().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.workspace, t.item] })],
+);
+
+export const payees = sqliteTable("payees", {
+  owner: text().primaryKey(),
+  vpa: text().notNull(),
+  payee: text().notNull(),
+});
+
+export const paymentLog = sqliteTable(
+  "payment_log",
+  {
+    workspace: text().notNull(),
+    booking: text().notNull(),
+    action: text().notNull(),
+    amount: integer().notNull(),
+    method: text().notNull(),
+    created: integer().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.workspace, t.booking, t.action] })],
+);

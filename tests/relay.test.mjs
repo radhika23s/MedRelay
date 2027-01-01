@@ -76,7 +76,13 @@ test("rental handover, queue, return, repair and inspection", async () => {
     act("handover", { ...book, pin: "000000", checked: true }),
     { code: 400 },
   );
-  await act("handover", { ...book, pin, checked: true });
+  await act("handover", {
+    ...book,
+    pin,
+    checked: true,
+    method: "cash",
+    received: true,
+  });
   await assert.rejects(act("cancel", book), { code: 409 });
   await act("return", book);
   const d = await act("repair", { item });

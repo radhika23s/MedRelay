@@ -1,3 +1,4 @@
+import { due } from "./payments.ts";
 import { z } from "zod";
 import {
   type Data,
@@ -31,10 +32,16 @@ const schema = z
       "repair",
       "pause",
       "queue",
+      "refundRequest",
+      "refundSent",
+      "depositSent",
     ]),
     item: id.optional(),
     booking: id.optional(),
     checked: z.literal(true).optional(),
+    method: z.enum(["cash", "upi"]).optional(),
+    received: z.literal(true).optional(),
+    sent: z.literal(true).optional(),
     cleaned: z.literal(true).optional(),
     pin: z
       .string()
@@ -52,6 +59,7 @@ const schema = z
         area: z.string().refine((k) => Object.hasOwn(areas, k)),
         provider: z.string().trim().min(2).max(50),
         mode: z.enum(modes),
+        deposit: z.number().int().min(0).max(50000).default(0),
         rate: z.number().int().min(0).max(5000),
         notes: z.string().trim().min(5).max(350),
         condition: z.enum(["Good", "Excellent", "New"]),
@@ -94,15 +102,29 @@ function itemSQL(db: D1Database, w: string, i: Item) {
       i.created,
     );
 }
+// Scope each payment history to the request already selected by the caller.
+export const ledgerSQL =
+  "(SELECT json_group_array(json_object('action',l.action,'amount',l.amount,'method',l.method,'created',l.created) ORDER BY l.created,l.rowid) FROM payment_log l WHERE l.workspace=r.workspace AND l.booking=r.id) AS history";
+export function withLedger({
+  history,
+  ...b
+}: Booking & { history: string }): Booking {
+  const ledger: NonNullable<Booking["ledger"]> = JSON.parse(history);
+  return {
+    ...b,
+    ledger,
+    paid: !!b.paid || ledger.some((e) => e.action === "collected"),
+  };
+}
 export async function read(db: D1Database, w: string): Promise<Data> {
   ensure(w, "Sign in required", 401);
   const query = (q: string) => db.prepare(q).bind(w);
   const [i, b, e, s] = await db.batch([
     query(
-      "SELECT id,title,kind,area,provider,mode,rate,notes,condition,state,created FROM equipment WHERE workspace=? ORDER BY created DESC,id",
+      "SELECT id,title,kind,area,provider,mode,rate,notes,condition,state,created,COALESCE((SELECT deposit FROM rental_settings s WHERE s.workspace=e.workspace AND s.item=e.id),0) deposit FROM equipment e WHERE workspace=? ORDER BY created DESC,id",
     ),
     query(
-      "SELECT id,item,borrower,days,status,CASE WHEN status='approved' THEN pin ELSE '' END AS pin,created,picked FROM requests WHERE workspace=? ORDER BY created DESC,rowid DESC",
+      `SELECT id,item,borrower,days,status,CASE WHEN status='approved' THEN pin ELSE '' END AS pin,created,picked,${ledgerSQL} FROM requests r WHERE workspace=? ORDER BY created DESC,rowid DESC`,
     ),
     query(
       "SELECT revision,item,actor,action,created FROM events WHERE workspace=? ORDER BY revision DESC LIMIT 60",
@@ -117,7 +139,9 @@ export async function read(db: D1Database, w: string): Promise<Data> {
   const events = e.results as unknown as EventRow[];
   return {
     items: i.results as unknown as Item[],
-    requests: b.results as unknown as Booking[],
+    requests: (b.results as unknown as (Booking & { history: string })[]).map(
+      withLedger,
+    ),
     events,
     saved: (s.results as { item: string }[]).map((t) => t.item),
     revision: events[0]?.revision ?? 0,
@@ -133,6 +157,7 @@ type Session = {
   org?: string;
   owner?: string;
   payment: string;
+  upi?: boolean;
   expires?: number;
   saved: string[];
   mail: boolean;
@@ -157,6 +182,8 @@ export async function change(
     "repair",
     "pause",
     "queue",
+    "refundSent",
+    "depositSent",
   ].includes(a.action);
   ensure(
     a.actor === (provider ? "Provider" : "Borrower"),
@@ -205,7 +232,11 @@ export async function change(
   if (a.action === "add") {
     const l = a.listing;
     ensure(
-      l && (l.mode === "Rental" ? l.rate > 0 : l.rate === 0),
+      l &&
+        (l.mode === "Rental"
+          ? l.rate > 0 &&
+            (!l.deposit || !session || session.payment === "manual")
+          : l.rate === 0 && !l.deposit),
       "Check your rate and listing details.",
       400,
     );
@@ -226,6 +257,8 @@ export async function change(
     statements.push(
       itemSQL(db, w, { ...l, id: key, state: "ready", created: now }),
     );
+    if (l.deposit)
+      run("INSERT INTO rental_settings VALUES(?,?,?)", w, key, l.deposit);
     log = "Listed equipment";
   } else {
     const it = d.items.find((x) => x.id === key);
@@ -328,7 +361,52 @@ export async function change(
           w,
           b.id,
         );
+      const manual =
+        it.mode === "Rental" && (!session || session.payment === "manual");
+      const entry = (action: string) =>
+        b.ledger?.find((e) => e.action === action);
+      const record = (action: string, amount: number, method: string) =>
+        run(
+          "INSERT INTO payment_log VALUES(?,?,?,?,?,?)",
+          w,
+          b.id,
+          action,
+          amount,
+          method,
+          now,
+        );
       switch (a.action) {
+        case "refundRequest":
+        case "refundSent":
+        case "depositSent": {
+          const payment = entry("collected");
+          ensure(
+            manual && b.status === "returned" && payment && !entry(a.action),
+            "Check the return and payment history.",
+          );
+          const amount = it.rate * b.days;
+          if (a.action === "refundRequest") {
+            ensure(
+              b.borrower === borrowerId,
+              "Only the borrower can request a refund.",
+              403,
+            );
+            record(a.action, amount, payment.method);
+            log = "Rental refund requested";
+          } else {
+            ensure(a.sent && a.method, "Confirm the transfer first.", 400);
+            const deposit = a.action === "depositSent";
+            ensure(
+              deposit ? !!it.deposit : !!entry("refundRequest"),
+              "No outstanding refund.",
+            );
+            record(a.action, deposit ? it.deposit! : amount, a.method);
+            log = deposit
+              ? "Deposit return recorded"
+              : "Rental refund recorded";
+          }
+          break;
+        }
         case "cancel":
           ensure(
             b.borrower === borrowerId &&
@@ -353,13 +431,28 @@ export async function change(
           ensure(b.status === "approved" && it.state === "ready");
           ensure(a.checked, "Confirm the item and recipient.", 400);
           ensure(a.pin === b.pin, "Incorrect pickup code.", 400);
+          if (manual) {
+            ensure(
+              a.received && a.method,
+              "Confirm receipt of the full pickup amount.",
+              400,
+            );
+            ensure(
+              a.method === "cash" || session?.upi,
+              "UPI unavailable for this provider.",
+              400,
+            );
+            record("collected", due(it, b.days), a.method);
+          }
           if (it.mode === "Donation") {
             move("donated", now);
             set("donated");
             log = "Donation handed over";
           } else {
             move("active", now);
-            log = "Handed over equipment";
+            log = manual
+              ? "Pickup and payment recorded"
+              : "Handed over equipment";
           }
           break;
         case "return":

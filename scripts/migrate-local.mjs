@@ -32,7 +32,11 @@ const names = JSON.parse(
 for (const path of readdirSync("drizzle")
   .filter((x) => x.endsWith(".sql"))
   .sort()) {
-  const marker = { "0000": "equipment", "0001": "providers" }[path.slice(0, 4)];
+  const marker = {
+    "0000": "equipment",
+    "0001": "providers",
+    "0002": "payment_log",
+  }[path.slice(0, 4)];
   if (!marker) throw Error("Register new migration in local runner");
   if (!names.includes(marker)) console.log(run("--file", "drizzle/" + path));
 }

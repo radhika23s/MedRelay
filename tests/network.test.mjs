@@ -31,7 +31,7 @@ function setup(config = {}) {
       u,
       c,
       {
-        actor: ["request", "cancel", "save"].includes(action)
+        actor: ["request", "cancel", "save", "refundRequest"].includes(action)
           ? "Borrower"
           : "Provider",
         revision: (await get(u)).revision,
@@ -180,9 +180,13 @@ test("disabled services and guarded live keys", async () => {
     }),
     "off",
   );
-  await assert.rejects(
-    act(ngo, "add", { listing: { ...listing, mode: "Rental", rate: 20 } }),
-    { code: 503 },
+  assert.equal(
+    (
+      await act(ngo, "add", {
+        listing: { ...listing, mode: "Rental", rate: 20 },
+      })
+    ).data.items[0].billing,
+    "manual",
   );
   await assert.rejects(act(alice, "subscribe"), { code: 503 });
 });
@@ -300,4 +304,120 @@ test("request envelope enforces origin, metadata, JSON and byte limits", async (
     await assert.rejects(parse("{}", override), { code: 403 });
   await assert.rejects(parse("x"), { code: 400 });
   await assert.rejects(parse(JSON.stringify("₹".repeat(1700))), { code: 413 });
+});
+test("cash pickup requires provider, live code, exact server total and confirmation", async () => {
+  const { act, get, reserve } = setup();
+  const { b, pin } = await reserve("Rental");
+  const handover = { ...b, pin, checked: true, method: "cash", received: true };
+  await assert.rejects(act(alice, "handover", handover), { code: 403 });
+  await assert.rejects(act(ngo, "handover", { ...handover, amount: 1 }), {
+    code: 400,
+  });
+  await assert.rejects(
+    act(ngo, "handover", { ...handover, received: undefined }),
+    { code: 400 },
+  );
+  await assert.rejects(act(ngo, "handover", { ...handover, method: "upi" }), {
+    code: 400,
+  });
+  assert.equal((await get(alice)).requests[0].ledger.length, 0);
+  await act(ngo, "handover", handover);
+  const paid = (await get(alice)).requests[0];
+  assert.equal(paid.paid, true);
+  assert.equal(paid.ledger[0].amount, 100);
+  assert.equal(paid.ledger[0].method, "cash");
+  await assert.rejects(act(alice, "checkout", b), { code: 409 });
+  await assert.rejects(act(alice, "refundRequest", b), { code: 409 });
+  await act(ngo, "return", b);
+  await assert.rejects(
+    act(ngo, "depositSent", { ...b, sent: true, method: "cash" }),
+    { code: 409 },
+  );
+});
+test("provider-only QR and separate deposit and rental refund receipts", async () => {
+  const { get, act } = setup();
+  const { paymentQR } = await import("../lib/payments.ts");
+  const details = { ...form, vpa: "example@invalid", payee: "Pune Test" };
+  await assert.rejects(act(ngo, "apply", { ...details, vpa: "x@y&am=5" }), {
+    code: 400,
+  });
+  await assert.rejects(act(ngo, "apply", { ...details, payee: "" }), {
+    code: 400,
+  });
+  const target = (await act(ngo, "apply", details)).data.network.membership.id;
+  await act(admin, "accept", { target });
+  await assert.rejects(
+    act(ngo, "add", { listing: { ...listing, deposit: 10 } }),
+    { code: 400 },
+  );
+  const item = (
+    await act(ngo, "add", {
+      listing: { ...listing, mode: "Rental", rate: 75, deposit: 600 },
+    })
+  ).data.items[0].id;
+  const booking = (await act(alice, "request", { item, days: 2 })).data
+    .requests[0].id;
+  const b = { item, booking };
+  const d = (await act(ngo, "approve", b)).data;
+  const merchant = d.network.membership;
+  const uri = paymentQR(merchant, d.items[0], d.requests[0]);
+  const url = new URL(uri);
+  assert.equal(url.searchParams.get("am"), "750.00");
+  assert.equal(url.searchParams.get("pa"), details.vpa);
+  assert.equal(url.searchParams.get("pn"), details.payee);
+  assert.equal(url.searchParams.get("tr"), booking.replaceAll("-", ""));
+  const { default: QR } = await import("../vendor/qr.mjs");
+  const qr = new QR(-1, 1);
+  qr.addData(uri);
+  qr.make();
+  assert.ok(qr.getModuleCount() > 21);
+  assert.ok(!JSON.stringify(await get(alice)).includes(details.vpa));
+  const pin = (await act(alice, "issue", b)).data.requests[0].pin;
+  await act(ngo, "handover", {
+    ...b,
+    pin,
+    checked: true,
+    received: true,
+    method: "upi",
+  });
+  await act(ngo, "return", b);
+  const sent = { ...b, method: "cash", sent: true };
+  await assert.rejects(act(ngo, "refundSent", sent), { code: 409 });
+  await assert.rejects(act(bob, "refundRequest", b), { code: 403 });
+  await act(alice, "refundRequest", b);
+  await assert.rejects(act(alice, "refundRequest", b), { code: 409 });
+  await assert.rejects(act(alice, "refundSent", sent), { code: 403 });
+  await assert.rejects(act(ngo, "refundSent", b), { code: 400 });
+  for (const op of ["depositSent", "refundSent"]) {
+    await act(ngo, op, sent);
+    await assert.rejects(act(ngo, op, sent), { code: 409 });
+  }
+  const [r] = (await get(alice)).requests;
+  assert.deepEqual(
+    r.ledger.map((e) => [e.action, e.amount]),
+    [
+      ["collected", 750],
+      ["refundRequest", 150],
+      ["depositSent", 600],
+      ["refundSent", 150],
+    ],
+  );
+  assert.equal(paymentQR(merchant, d.items[0], r), "");
+  assert.equal((await get(bob)).requests.length, 0);
+  assert.equal((await get(admin)).requests.length, 0);
+});
+test("cancel before pickup leaves no payment or redeemable code", async () => {
+  const { act, reserve, get } = setup();
+  const { b, pin } = await reserve("Rental");
+  await act(alice, "cancel", b);
+  await assert.rejects(
+    act(ngo, "handover", {
+      ...b,
+      pin,
+      checked: true,
+      received: true,
+      method: "cash",
+    }),
+  );
+  assert.deepEqual((await get(alice)).requests[0].ledger, []);
 });

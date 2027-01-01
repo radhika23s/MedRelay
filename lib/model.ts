@@ -27,6 +27,7 @@ export type Item = {
   point?: string;
   paused?: boolean;
   billing?: string;
+  deposit?: number;
   id: string;
   title: string;
   kind: number;
@@ -39,7 +40,14 @@ export type Item = {
   state: "ready" | "inspection" | "maintenance" | "donated";
   created: number;
 };
+export type PaymentEntry = {
+  action: "collected" | "refundRequest" | "refundSent" | "depositSent";
+  amount: number;
+  method: "cash" | "upi";
+  created: number;
+};
 export type Booking = {
+  ledger?: PaymentEntry[];
   expires?: number;
   paid?: boolean;
   id: string;
@@ -214,6 +222,8 @@ export function seed(): Item[] {
   }));
 }
 export type Provider = {
+  vpa?: string;
+  payee?: string;
   id: string;
   email: string;
   name: string;

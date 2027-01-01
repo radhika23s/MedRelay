@@ -1,5 +1,13 @@
 import { z } from "zod";
-import { NETWORK as W, change, code, ensure, Problem } from "./service.ts";
+import {
+  NETWORK as W,
+  change,
+  code,
+  ensure,
+  Problem,
+  ledgerSQL,
+  withLedger,
+} from "./service.ts";
 import {
   type Config,
   forecast,
@@ -14,6 +22,8 @@ import {
   type EventRow,
   type Data,
 } from "./model.ts";
+const billing = (c: Config) =>
+  paymentMode(c) === "off" ? "manual" : paymentMode(c);
 type User = { userId: string; email: string };
 const admin = (u: User, c: Config) =>
   !!c.MEDRELAY_ADMIN_EMAIL &&
@@ -38,11 +48,11 @@ export async function networkRead(
     root = admin(u, c);
   const [i, b, e, s, m, a, p, v] = await db.batch([
     q(
-      `SELECT e.id,e.title,e.kind,e.area,e.mode,e.rate,e.notes,e.condition,e.provider,e.created,e.state,t.billing,p.point,
+      `SELECT e.id,e.title,e.kind,e.area,e.mode,e.rate,e.notes,e.condition,e.provider,e.created,e.state,t.billing,p.point,COALESCE(s.deposit,0) deposit,
  p.owner=? AS managed,p.status!='approved' AS paused,
  EXISTS(SELECT 1 FROM requests r WHERE r.workspace=e.workspace AND r.item=e.id AND r.status IN ('requested','approved','active')) AS busy
  FROM equipment e JOIN custody t ON t.item=e.id JOIN providers p ON p.owner=t.owner
- WHERE e.workspace=? AND (p.status='approved' OR EXISTS(SELECT 1 FROM requests r WHERE r.workspace=e.workspace AND r.item=e.id AND r.borrower=?))
+ LEFT JOIN rental_settings s ON s.workspace=e.workspace AND s.item=e.id WHERE e.workspace=? AND (p.status='approved' OR EXISTS(SELECT 1 FROM requests r WHERE r.workspace=e.workspace AND r.item=e.id AND r.borrower=?))
  ORDER BY e.created DESC`,
       id,
       W,
@@ -51,7 +61,7 @@ export async function networkRead(
     q(
       `SELECT r.id,r.item,r.days,r.status,r.created,r.picked,CASE WHEN r.borrower=? THEN 'You' ELSE 'Request '||substr(r.id,1,8) END borrower,
  CASE WHEN r.borrower=? AND p.status='approved' AND r.status='approved' AND x.expires>? THEN r.pin ELSE '' END pin,
- x.expires,f.paid FROM requests r JOIN custody t ON t.item=r.item JOIN providers p ON p.owner=t.owner
+ x.expires,f.paid,${ledgerSQL} FROM requests r JOIN custody t ON t.item=r.item JOIN providers p ON p.owner=t.owner
  LEFT JOIN pickup x ON x.booking=r.id LEFT JOIN receipts f ON f.booking=r.id
  WHERE r.workspace=? AND (r.borrower=? OR (t.owner=? AND p.status='approved')) ORDER BY r.created DESC,r.rowid DESC`,
       id,
@@ -70,9 +80,12 @@ export async function networkRead(
       +root,
     ),
     q("SELECT item FROM saved WHERE workspace=?", "member:" + id),
-    q("SELECT id,email,name,point,status FROM providers WHERE owner=?", id),
     q(
-      "SELECT id,email,name,point,status FROM providers WHERE ?=1 ORDER BY rowid DESC",
+      "SELECT id,email,name,point,status,vpa,payee FROM providers LEFT JOIN payees USING(owner) WHERE owner=?",
+      id,
+    ),
+    q(
+      "SELECT id,email,name,point,status,vpa,payee FROM providers LEFT JOIN payees USING(owner) WHERE ?=1 ORDER BY providers.rowid DESC",
       +root,
     ),
     q("SELECT 1 FROM alerts WHERE member=?", id),
@@ -84,7 +97,7 @@ export async function networkRead(
     busy: !!t.busy,
     paused: !!t.paused,
   }));
-  const requests = rows<Booking>(b).map((t) => ({ ...t, paid: !!t.paid }));
+  const requests = rows<Booking & { history: string }>(b).map(withLedger);
   const owned = new Set(items.filter((t) => t.managed).map((t) => t.id));
   const since = items.reduce(
     (n, t) => (t.managed ? Math.min(n, t.created) : n),
@@ -102,7 +115,7 @@ export async function networkRead(
       applications: rows<Provider>(a),
       mail: mailEnabled(c),
       subscribed: !!p.results.length,
-      payment: paymentMode(c),
+      payment: billing(c),
       demand: forecast(
         requests.filter((t) => owned.has(t.item)).map((t) => t.created),
         Date.now(),
@@ -147,6 +160,19 @@ const payload = z
     days: z.number().int().min(1).max(90).optional(),
     cleaned: z.literal(true).optional(),
     checked: z.literal(true).optional(),
+    method: z.enum(["cash", "upi"]).optional(),
+    received: z.literal(true).optional(),
+    sent: z.literal(true).optional(),
+    vpa: z
+      .string()
+      .trim()
+      .regex(/^([a-zA-Z0-9][a-zA-Z0-9._-]{1,63}@[a-zA-Z0-9]{2,32})?$/)
+      .optional(),
+    payee: z
+      .string()
+      .trim()
+      .regex(/^([a-zA-Z0-9][a-zA-Z0-9 .-]{1,49})?$/)
+      .optional(),
     listing: z.unknown().optional(),
   })
   .strict();
@@ -161,7 +187,7 @@ export async function networkChange(
   const q = query(db),
     id = u.userId,
     now = Date.now(),
-    mode = paymentMode(c);
+    mode = billing(c);
   await limit(db, "write:" + id, 35, 60000);
   const parsed = payload.safeParse(body);
   ensure(parsed.success, "Check the form fields.", 400);
@@ -201,6 +227,14 @@ export async function networkChange(
       a.point,
       root ? "approved" : "pending",
     );
+    ensure(
+      !!a.vpa === !!a.payee,
+      "Fill in both UPI fields or leave both blank.",
+      400,
+    );
+    run("DELETE FROM payees WHERE owner=?", id);
+    if (a.vpa && a.payee)
+      run("INSERT INTO payees VALUES(?,?,?)", id, a.vpa, a.payee);
     if (root) actor = "Admin";
     message = root ? "Community desk opened" : "Application submitted";
   } else if (["accept", "reject", "suspend"].includes(op)) {
@@ -261,7 +295,7 @@ export async function networkChange(
         ["request", "approve", "handover", "issue", "checkout"].includes(op)
       )
         ensure(
-          mode !== "off" && unit.billing === mode,
+          unit.billing === "manual" ? op !== "checkout" : unit.billing === mode,
           "Rental checkout unavailable.",
         );
     }
@@ -333,7 +367,8 @@ export async function networkChange(
         id,
         org: me?.status === "approved" ? me.name : undefined,
         owner,
-        payment: mode,
+        payment: op === "add" ? mode : unit?.billing || mode,
+        upi: !!me?.vpa && !!me.payee,
         expires: b?.expires,
         saved: d.saved,
         mail: mailEnabled(c),

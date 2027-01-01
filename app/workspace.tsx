@@ -38,6 +38,8 @@ import {
   type Data,
   type Booking,
 } from "../lib/model";
+import { manual, due, paymentQR, paymentStatus } from "../lib/payments";
+import { RentalTotal, Receipt } from "./receipt";
 import QRCode from "../vendor/qr.mjs";
 
 const labels: Record<string, string> = {
@@ -95,7 +97,7 @@ function Photo({ item }: { item: Item }) {
   );
 }
 function QR({ value }: { value: string }) {
-  const q = new QRCode(1, 1);
+  const q = new QRCode(-1, 1);
   q.addData(value);
   q.make();
   const n = q.getModuleCount();
@@ -104,7 +106,9 @@ function QR({ value }: { value: string }) {
       className="qr"
       viewBox={"-4 -4 " + (n + 8) + " " + (n + 8)}
       role="img"
-      aria-label="QR with pickup code"
+      aria-label={
+        value.startsWith("upi:") ? "UPI payment QR" : "QR with pickup code"
+      }
       shapeRendering="crispEdges"
     >
       <rect x="-4" y="-4" width={n + 8} height={n + 8} fill="white" />
@@ -209,6 +213,7 @@ function AddForm({
           mode,
           kind: types.indexOf(kind),
           condition,
+          deposit: Number(f.get("deposit") || 0),
           rate: Number(f.get("rate") || 0),
         });
       }}
@@ -266,10 +271,29 @@ function AddForm({
         />
       </div>
       {mode === "Rental" && (
-        <label>
-          Rate per day (₹)
-          <input name="rate" required type="number" min="1" max="5000" />
-        </label>
+        <>
+          <label>
+            Rate per day (₹)
+            <input name="rate" required type="number" min="1" max="5000" />
+          </label>
+          {(!network || network.payment === "manual") && (
+            <label>
+              Refundable deposit (₹)
+              <input
+                type="number"
+                name="deposit"
+                min="0"
+                max="50000"
+                defaultValue="0"
+                required
+              />
+              <small>
+                Collected at pickup and returned separately after equipment
+                return.
+              </small>
+            </label>
+          )}
+        </>
       )}
       <label>
         Item and pickup notes
@@ -294,6 +318,7 @@ function AddForm({
 
 export default function Workspace({ shared }: { shared: boolean }) {
   const api = shared ? "/api/relay?network=1" : "/api/relay";
+  const [receiptId, setReceiptId] = useState("");
   const [checkoutURL, setCheckoutURL] = useState("");
   const [now, setNow] = useState(Date.now);
   const seq = useRef(0);
@@ -339,6 +364,12 @@ export default function Workspace({ shared }: { shared: boolean }) {
     Number(range !== "Any distance");
   const myRequest = mine.find((b) => b.item === itemId && current(b));
   const active = requests.find((b) => b.item === itemId && occupied(b));
+  const receipt = requests.find((b) => b.id === receiptId);
+  const rentalBookings = operatorBookings.filter((b) => manual(one(b.item)));
+  const qr =
+    selected && active && net?.membership
+      ? paymentQR(net.membership, selected, active)
+      : "";
   const state = selected ? status(selected, requests) : "";
   const filtered = items
     .filter(
@@ -405,6 +436,10 @@ export default function Workspace({ shared }: { shared: boolean }) {
     setDays("7");
     open(which);
   };
+  const seePayment = (b: Booking) => {
+    setReceiptId(b.id);
+    show(b.item, "receipt");
+  };
   function accept(d: Data) {
     setData((old) => (old.revision > d.revision ? old : d));
     setReady(true);
@@ -458,7 +493,9 @@ export default function Workspace({ shared }: { shared: boolean }) {
     setError("");
     setToast("");
     try {
-      const actor = ["save", "cancel", "request"].includes(action)
+      const actor = ["save", "cancel", "request", "refundRequest"].includes(
+        action,
+      )
         ? "Borrower"
         : "Provider";
       const res = await fetch(api, {
@@ -903,7 +940,10 @@ export default function Workspace({ shared }: { shared: boolean }) {
                     </p>
                     <p>
                       {b.days
-                        ? b.days + " days · " + money(b.days * i.rate)
+                        ? b.days +
+                          " days · " +
+                          money(due(i, b.days)) +
+                          (manual(i) ? " at pickup" : "")
                         : "Donation"}{" "}
                       · Requested {date(b.created)}
                     </p>
@@ -924,7 +964,15 @@ export default function Workspace({ shared }: { shared: boolean }) {
                     )}
                   </div>
                   <div className="inline actions">
+                    {manual(i) && (
+                      <button className="outline" onClick={() => seePayment(b)}>
+                        <Wallet />
+                        {paymentStatus(b)}
+                        {b.paid ? " · Receipt" : ""}
+                      </button>
+                    )}
                     {shared &&
+                      !manual(i) &&
                       i.mode === "Rental" &&
                       !!b.picked &&
                       (b.paid ? (
@@ -1028,6 +1076,33 @@ export default function Workspace({ shared }: { shared: boolean }) {
                   </p>
                 </div>
               )}
+              {!!rentalBookings.length && (
+                <details className="rentalHistory">
+                  <summary>
+                    Rental payments & refunds ({rentalBookings.length})
+                  </summary>
+                  <div className="stack">
+                    {rentalBookings.map((b) => {
+                      const i = one(b.item);
+                      const held =
+                        b.paid &&
+                        !!i.deposit &&
+                        !b.ledger?.some((e) => e.action === "depositSent");
+                      return (
+                        <button
+                          key={b.id}
+                          className="outline"
+                          onClick={() => seePayment(b)}
+                        >
+                          {i.title} · {b.borrower} · {date(b.created)} ·{" "}
+                          {money(due(i, b.days))} · {paymentStatus(b)}
+                          {held ? " · Deposit held" : ""}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </details>
+              )}
               <h2>{shared ? "Your inventory" : "Network inventory"}</h2>
               {inventory.map((i) => {
                 const s = status(i, requests),
@@ -1050,7 +1125,7 @@ export default function Workspace({ shared }: { shared: boolean }) {
                         <p>
                           {b.borrower} ·{" "}
                           {b.days
-                            ? b.days + " days · " + money(i.rate * b.days)
+                            ? b.days + " days · " + money(due(i, b.days))
                             : "Donation"}
                           {b.picked
                             ? " · Due " + date(b.picked + b.days * 86400000)
@@ -1118,6 +1193,7 @@ export default function Workspace({ shared }: { shared: boolean }) {
             (
               {
                 account: net?.admin ? "Network administration" : "My account",
+                receipt: receipt?.paid ? "Rental receipt" : "Payment details",
                 checkout: "Rental checkout",
                 area: "Your neighbourhood",
                 filters: "Filter equipment",
@@ -1138,6 +1214,22 @@ export default function Workspace({ shared }: { shared: boolean }) {
           onClose={close}
         >
           {alert}
+          {modal === "receipt" && receipt && selected && (
+            <Receipt
+              booking={receipt}
+              item={selected}
+              provider={provider}
+              demo={!shared}
+              disabled={disabled}
+              onAction={(action, fields) =>
+                act(action, {
+                  item: receipt.item,
+                  booking: receipt.id,
+                  ...fields,
+                })
+              }
+            />
+          )}
           {modal === "checkout" && checkoutURL && (
             <div className="stack">
               <p>
@@ -1199,6 +1291,37 @@ export default function Workspace({ shared }: { shared: boolean }) {
                       placeholder="Community centre, Nigdi · 10 am to 4 pm"
                     />
                   </label>
+                  {net.payment === "manual" && (
+                    <details className="rentalHistory">
+                      <summary>Optional UPI QR at pickup</summary>
+                      <div className="stack">
+                        <p>
+                          Leave both blank for cash only. Use your
+                          organisation’s existing payment address and registered
+                          name. Only your desk and the administrator can view
+                          these details in MedRelay.
+                        </p>
+                        <label>
+                          UPI ID
+                          <input
+                            name="vpa"
+                            maxLength={97}
+                            autoComplete="off"
+                            placeholder="Organisation UPI ID"
+                          />
+                        </label>
+                        <label>
+                          Registered payee name
+                          <input
+                            name="payee"
+                            maxLength={50}
+                            autoComplete="off"
+                            placeholder="Letters, numbers, spaces, dots or hyphens"
+                          />
+                        </label>
+                      </div>
+                    </details>
+                  )}
                   <p>
                     {net.admin
                       ? "Open a desk to list equipment under MedRelay."
@@ -1215,9 +1338,10 @@ export default function Workspace({ shared }: { shared: boolean }) {
                 <>
                   <h3>Provider applications</h3>
                   <p>
-                    Verify the organisation, work email and pickup point
-                    independently before granting access. Suspension pauses
-                    listings and handovers until reinstatement.
+                    Verify the organisation, work email, pickup point and any
+                    payment address independently before granting access.
+                    Suspension pauses listings and handovers until
+                    reinstatement.
                   </p>
                   {!net.applications.some(
                     (p) => p.id !== net.membership?.id,
@@ -1231,6 +1355,11 @@ export default function Workspace({ shared }: { shared: boolean }) {
                         </strong>
                         <p>{p.email}</p>
                         <p>{p.point}</p>
+                        {p.vpa && (
+                          <p>
+                            UPI · {p.payee} · {p.vpa}
+                          </p>
+                        )}
                         <div className="inline">
                           {["pending", "suspended"].includes(p.status) && (
                             <button
@@ -1264,7 +1393,9 @@ export default function Workspace({ shared }: { shared: boolean }) {
                     ))}
                   <h3>Service status</h3>
                   <p>
-                    Payments · {net.payment} <br />
+                    Payments ·{" "}
+                    {net.payment === "manual" ? "Pay at pickup" : net.payment}{" "}
+                    <br />
                     Email · {net.mail ? "Configured" : "Off"}
                   </p>
                 </>
@@ -1369,7 +1500,8 @@ export default function Workspace({ shared }: { shared: boolean }) {
               <p>
                 Approved organisations list equipment. Request an item and check
                 My requests for approval. Generate a ten-minute code at pickup.
-                Rentals, when enabled, are invoiced after pickup.
+                For pay-at-pickup rentals, check the amount and recipient in
+                person. Pay once and keep your receipt in My requests.
               </p>
               <p>
                 Photos are illustrative. Confirm the item and pickup point with
@@ -1461,6 +1593,7 @@ export default function Workspace({ shared }: { shared: boolean }) {
                 </button>
               ) : shared &&
                 selected.mode === "Rental" &&
+                !manual(selected) &&
                 selected.billing !== net?.payment ? (
                 <p>Checkout disabled</p>
               ) : myRequest ? (
@@ -1497,11 +1630,20 @@ export default function Workspace({ shared }: { shared: boolean }) {
                           onChange={(e) => setDays(e.target.value)}
                         />
                       </label>
-                      <div>
-                        Estimated total
-                        <h3>{money(Number(days) * selected.rate)}</h3>
-                      </div>
+                      {manual(selected) ? (
+                        <div>
+                          Rate per day<h3>{money(selected.rate)}</h3>
+                        </div>
+                      ) : (
+                        <div>
+                          Estimated total
+                          <h3>{money(Number(days) * selected.rate)}</h3>
+                        </div>
+                      )}
                     </div>
+                  )}
+                  {manual(selected) && (
+                    <RentalTotal item={selected} days={Number(days)} />
                   )}
                   <small>
                     {hold
@@ -1511,7 +1653,9 @@ export default function Workspace({ shared }: { shared: boolean }) {
                         : "Your loan starts at pickup after provider approval."}{" "}
                     {shared
                       ? selected.mode === "Rental"
-                        ? "Rental payment is due at handover."
+                        ? manual(selected)
+                          ? "Pay cash at pickup or use the provider’s UPI QR if offered. Cancel before pickup for no charge."
+                          : "Checkout is available after handover."
                         : ""
                       : "Demo only. No payment is collected."}
                   </small>
@@ -1548,6 +1692,16 @@ export default function Workspace({ shared }: { shared: boolean }) {
           {modal === "code" && myRequest?.status === "approved" && (
             <div className="stack center">
               <h3>{selected?.title}</h3>
+              {selected && manual(selected) && (
+                <>
+                  <RentalTotal item={selected} days={myRequest.days} />
+                  <small>
+                    {shared
+                      ? "Pay the provider in person. Verify the payee and amount. The pickup code is separate from any UPI PIN."
+                      : "Practice only. No money changes hands."}
+                  </small>
+                </>
+              )}
               {shared &&
               (!myRequest.pin ||
                 !myRequest.expires ||
@@ -1590,7 +1744,14 @@ export default function Workspace({ shared }: { shared: boolean }) {
               className="stack"
               onSubmit={(e) => {
                 e.preventDefault();
+                const form = new FormData(e.currentTarget);
                 act("handover", {
+                  ...(selected && manual(selected)
+                    ? {
+                        method: form.get("method"),
+                        received: form.has("received"),
+                      }
+                    : {}),
                   item: itemId,
                   booking: active.id,
                   pin,
@@ -1601,6 +1762,52 @@ export default function Workspace({ shared }: { shared: boolean }) {
               <p>
                 {selected?.title} · {active.borrower}
               </p>
+              {selected && manual(selected) && (
+                <>
+                  <RentalTotal item={selected} days={active.days} />
+                  {qr && (
+                    <details className="rentalHistory payAtDesk">
+                      <summary>
+                        Show UPI QR for {money(due(selected, active.days))}
+                      </summary>
+                      <div className="stack center">
+                        <QR value={qr} />
+                        <strong>
+                          {net?.membership?.payee} · {net?.membership?.vpa}
+                        </strong>
+                        <small>
+                          Check the payee and amount in the payment app. If a
+                          transfer is pending, verify its status before trying
+                          again.
+                        </small>
+                      </div>
+                    </details>
+                  )}
+                  <label>
+                    Payment received by
+                    <span className="select">
+                      <select name="method" required defaultValue="cash">
+                        <option value="cash">Cash on pickup</option>
+                        {qr && <option value="upi">UPI</option>}
+                      </select>
+                      <ChevronDown />
+                    </span>
+                  </label>
+                  <label className="tick">
+                    <input type="checkbox" required name="received" />
+                    {shared
+                      ? "I counted the cash or verified the credit in my account for "
+                      : "Simulate receiving "}
+                    {money(due(selected, active.days))}.
+                  </label>
+                  {shared && (
+                    <small>
+                      A screenshot alone cannot confirm a payment. Never enter a
+                      UPI PIN here.
+                    </small>
+                  )}
+                </>
+              )}
               <label>
                 Six-digit code from borrower
                 <input
